@@ -5,6 +5,11 @@ import Account, { Welcome } from "./Account.jsx";
 import Details from "./Details.jsx";
 import Event from "./Event.jsx";
 import People from "./People.jsx";
+import Home from "./Home.jsx";
+import Icon from "./Icon.jsx";
+import { eventArt, img, tint } from "./art.js";
+import "@fontsource-variable/gabarito";
+import "@fontsource-variable/figtree";
 import "./style.css";
 
 // Google sends people back with its answer after the #. Take it out of the address bar right away.
@@ -30,6 +35,7 @@ function App() {
   const refresh = () => api("/status").then(setStatus).catch(() => {});
   const hash = useHash();
   const [, id, page] = hash.split("/");
+  const entrance = ["sign-up", "sign-in", "join"].includes(id);
   const [problem, setProblem] = useState("");
   useEffect(() => {
     if (fromGoogle && !sent) {
@@ -44,7 +50,9 @@ function App() {
   if (!status) return null;
   if (status.hosted && (!status.person || id === "join")) {
     const code = id === "join" ? decodeURIComponent(page || "") : "";
-    return <main><Welcome key={code} code={code} open={status.public} google={status.google} problem={problem} onDone={refresh} /></main>;
+    if (!id && !problem) return <Home open={status.public} />;
+    const done = () => refresh().then(() => { if (entrance) location.hash = "#/"; });
+    return <Welcome key={code + id} code={code} first={id} open={status.public} google={status.google} problem={problem} onDone={done} />;
   }
   const { person } = status;
 
@@ -53,25 +61,32 @@ function App() {
   else if (id === "account" && person) view = <Account person={person} google={status.google} onChange={refresh} />;
   else if (id === "new") view = <Details key="new" />;
   else if (id && page === "edit") view = <Details key={id} id={id} />;
-  else if (id) view = <Event key={id} id={id} needsKey={!status.has_key} hosted={status.hosted} blocked={person?.out_of_money} onKey={refresh} />;
+  else if (id && !entrance) view = <Event key={id} id={id} needsKey={!status.has_key} hosted={status.hosted} blocked={person?.out_of_money} onKey={refresh} />;
 
+  const here = id === "people" || id === "account" || id === "new" ? id : id && !entrance ? "" : "home";
+  const tab = (name, href, icon, text) => <a href={href} aria-current={here === name ? "page" : undefined}><Icon name={icon} /><span>{text}</span></a>;
   return (
-    <>
-      <header className="top">
+    <div className="app">
+      <header className="side">
         <a href="#/" className="brand">SponsorScout</a>
-        {status.demo && <span className="tag warn">Demo: all results are placeholder text</span>}
-        {!status.hosted && status.has_key && !status.demo && (
-          <button className="link" onClick={() => confirm("Forget the saved API key on this computer?")
-            && api("/key", "DELETE").then(setStatus)}>Forget API key</button>
-        )}
-        {person?.is_owner && <a href="#/people">People</a>}
-        {person && !person.is_owner && (
-          <span className="muted">${person.left.toFixed(2)} left</span>)}
-        {person && <a href="#/account">Account</a>}
-        {(person?.email || person?.is_owner) && <button className="link" onClick={() => api("/sign-out", "POST").then(refresh)}>Sign out</button>}
+        <nav aria-label="Main">
+          {tab("home", "#/", "home", "Events")}
+          {tab("new", "#/new", "plus", "New event")}
+          {person?.is_owner && tab("people", "#/people", "people", "People")}
+          {person && tab("account", "#/account", "me", "Account")}
+        </nav>
+        <div className="side-end">
+          {status.demo && <span className="tag">Demo<span className="long">: placeholder text</span></span>}
+          {person && !person.is_owner && <span className="tag"><strong>${person.left.toFixed(2)}</strong> <span className="long">of agent work </span>left</span>}
+          {!status.hosted && status.has_key && !status.demo && (
+            <button className="link" onClick={() => confirm("Forget the saved API key on this computer?")
+              && api("/key", "DELETE").then(setStatus)}>Forget API key</button>)}
+          {(person?.email || person?.is_owner) && (
+            <button className="out" onClick={() => api("/sign-out", "POST").then(() => { location.hash = "#/"; refresh(); })}><Icon name="out" /><span>Sign out</span></button>)}
+        </div>
       </header>
       <main>{problem && <p className="error" role="alert">{problem}</p>}{view}</main>
-    </>
+    </div>
   );
 }
 
@@ -98,30 +113,32 @@ function Events({ noAccount }) {
         <div className="row">
           <label className="button">Open a saved copy
             <input type="file" accept=".json,application/json" className="hidden" onChange={open} /></label>
-          <a className="button primary" href="#/new">New event</a>
+          {events?.length > 0 && <a className="button primary" href="#/new">New event</a>}
         </div>
       </div>
       {error && <p className="error" role="alert">{error}</p>}
-      {events?.length === 0 && (
-        <div className="empty">
-          <p>Describe an event and what you need from sponsors. The agents find businesses, research them, rank them
-            and draft a message to each one.</p>
-          <p>Nothing is ever sent. You review the messages and send them yourself.</p>
-        </div>
-      )}
       {noAccount && (
-        <p className="notice"><a href="#/account">Make an account</a> to sign in with an email and password on any device.
-          Your events here stay with you.</p>
+        <p className="notice"><a href="#/account">Make an account</a> to sign in on any device. Your events here stay with you.</p>
+      )}
+      {events?.length === 0 && (
+        <div className="empty sky">
+          <div>
+            <h2>Who's going to say yes?</h2>
+            <p>Describe your event and what you need. The agents find businesses that fit and draft a message to each one.
+              Nothing is sent. You review the messages and send them yourself.</p>
+            <a className="button primary big" href="#/new">Plan your first event</a>
+          </div>
+          <img src={img("megaphone")} alt="" />
+        </div>
       )}
       <ul className="events">
         {events?.map((e) => (
           <li key={e.id}>
             <a href={`#/${e.id}`}>
+              <span className={`cover ${tint(e.event_name)}`}><img src={eventArt(e.event_name)} alt="" />
+                <span className="pill">{e.run_status === "running" ? "Agents working" : e.drafts ? `${e.drafts} ${e.drafts === 1 ? "pitch" : "pitches"}` : "Not started"}</span></span>
               <strong>{e.event_name}</strong>
               <span className="muted">{[e.organization, e.event_when].filter(Boolean).join(", ")}</span>
-              <span className="muted">
-                {e.run_status === "running" ? "Agents working" : e.drafts ? `${e.drafts} pitches` : "No pitches yet"}
-              </span>
             </a>
           </li>
         ))}

@@ -154,7 +154,7 @@ def create_app(store: Store, demo=None, site: access.Site | None = None):
         if "transfer-encoding" in request.headers or not size.isdigit() or int(size) > LARGEST_REQUEST:
             return JSONResponse({"detail": "That's too large."}, 413)
         response = await call_next(request)
-        response.headers["Content-Security-Policy"] = "default-src 'self'; img-src data:; frame-ancestors 'none'"
+        response.headers["Content-Security-Policy"] = "default-src 'self'; img-src 'self' data:; frame-ancestors 'none'"
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["Referrer-Policy"] = "no-referrer"
         return response

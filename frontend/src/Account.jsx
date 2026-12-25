@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { api } from "./api.js";
+import { img } from "./art.js";
 
 /** A form that shows what went wrong and can't be sent twice. */
 function Form({ onSend, button, children }) {
@@ -74,9 +75,22 @@ function SignUp({ onCode }) {
   );
 }
 
+/** The sign-in pages: a form beside a picture. */
+function Door({ children }) {
+  return (
+    <div className="door">
+      <div className="door-form"><a href="#/" className="brand">SponsorScout</a><div className="signin">{children}</div></div>
+      <div className="door-art coral" aria-hidden="true">
+        <p>Find your yes.</p>
+        <img src={img("handshake")} alt="" /><img src={img("running_shoe")} alt="" /><img src={img("pizza")} alt="" /><img src={img("performing_arts")} alt="" />
+      </div>
+    </div>
+  );
+}
+
 /** Everything someone sees before they are signed in. */
-export function Welcome({ code, open, google, problem, onDone }) {
-  const [page, setPage] = useState(code ? "link" : open ? "sign up" : "sign in");
+export function Welcome({ code, first, open, google, problem, onDone }) {
+  const [page, setPage] = useState(code ? "link" : open && first === "sign-up" ? "sign up" : "sign in");
   const [recovery, setRecovery] = useState("");
   const go = (to, text) => <button type="button" className="link" onClick={() => setPage(to)}>{text}</button>;
 
@@ -88,14 +102,13 @@ export function Welcome({ code, open, google, problem, onDone }) {
     dispatchEvent(new HashChangeEvent("hashchange"));
   }
 
-  if (recovery) return <div className="signin"><RecoveryCode code={recovery} onDone={onDone} /></div>;
+  if (recovery) return <Door><RecoveryCode code={recovery} onDone={onDone} /></Door>;
   return (
-    <div className="signin">
+    <Door>
       {problem && <p className="error" role="alert">{problem}</p>}
       {page === "sign up" && <>
-        <h1>Find sponsors for your event</h1>
-        <p>Describe an event, and AI agents find businesses that could sponsor it and draft a message to each one.
-          You review the messages and send them yourself. It's free to try.</p>
+        <h1>Let's find your yes</h1>
+        <p>It's free to try. Make an account and plan your first event.</p>
         {google && <><Google /><Or /></>}
         <SignUp onCode={setRecovery} />
         <p>Already have an account? {go("sign in", "Sign in")}</p>
@@ -104,7 +117,7 @@ export function Welcome({ code, open, google, problem, onDone }) {
           {" "}<a href="/privacy.html">Privacy</a></p>
       </>}
       {page === "sign in" && <>
-        <h1>Sign in to SponsorScout</h1>
+        <h1>Welcome back</h1>
         {google && <><Google /><Or /></>}
         <Form key="in" button="Sign in" onSend={async (form) => { await api("/log-in", "POST", form); await onDone(); }}>
           <Email />
@@ -131,7 +144,7 @@ export function Welcome({ code, open, google, problem, onDone }) {
         </Form>
         <p>{go("sign in", "Sign in with an email instead")}</p>
       </>}
-    </div>
+    </Door>
   );
 }
 

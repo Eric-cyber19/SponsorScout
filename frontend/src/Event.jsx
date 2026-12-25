@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useState } from "react";
 import { api } from "./api.js";
 import { CRITERIA } from "./Details.jsx";
+import { Dots } from "./Home.jsx";
+import { businessArt, eventArt, tint } from "./art.js";
 
 const OUTCOMES = {
   waiting: "Waiting", researched: "Researched", scored: "Scored", drafted: "Pitch ready", "low score": "Low score",
@@ -37,11 +39,18 @@ export default function Event({ id, needsKey, hosted, blocked, onKey }) {
 
   return (
     <>
-      <div className="row spread">
+      <div className={`banner ${tint(details.event_name)}`}>
+        <img src={eventArt(details.event_name)} alt="" />
         <div>
           <h1>{details.event_name}</h1>
-          <p className="muted">{[details.organization, details.event_when].filter(Boolean).join(", ")}</p>
+          <p>{[details.organization, details.event_when].filter(Boolean).join(", ")}</p>
         </div>
+      </div>
+      <div className="row spread">
+        <ul className="stats">
+          {leads.some((b) => b.body) && [["to review", "To review"], ["approved", "Approved"], ["sent", "Sent"], ["said yes", "Said yes"]].map(([s, name]) => (
+            <li key={s}><strong>{count(s)}</strong>{name}</li>))}
+        </ul>
         <div className="row">
           {running
             ? <button onClick={() => act(`/campaigns/${id}/stop`, "POST")}>Stop</button>
@@ -70,8 +79,7 @@ export default function Event({ id, needsKey, hosted, blocked, onKey }) {
       )}
       {!running && leads.length > 0 && (
         <p className="muted">
-          {count("to review")} to review, {count("approved")} approved, {count("sent")} sent, {count("said yes")} said yes.
-          {event.cost > 0 && ` Spent $${event.cost.toFixed(2)} so far.`} Running again leaves alone anything you edited or decided.
+          {event.cost > 0 && `Agent work so far: $${event.cost.toFixed(2)}. `}Running again leaves alone anything you edited or decided.
         </p>
       )}
 
@@ -81,8 +89,9 @@ export default function Event({ id, needsKey, hosted, blocked, onKey }) {
             {leads.map((b) => (
               <li key={b.id}>
                 <button aria-current={b.id === open.id} onClick={() => setOpenId(b.id)}>
-                  <span className="score">{b.total ?? "–"}</span>
+                  <Avatar name={b.name} />
                   <span className="name">{b.name}<small>{label(b)}</small></span>
+                  <span className="score">{b.total ?? ""}</span>
                 </button>
               </li>
             ))}
@@ -130,10 +139,15 @@ function KeyForm({ onSaved }) {
   );
 }
 
+function Avatar({ name }) {
+  const art = businessArt(name);
+  return <span className={`avatar ${tint(name)}`} aria-hidden="true">{art ? <img src={art} alt="" /> : name.replace(/^the /i, "")[0]?.toUpperCase()}</span>;
+}
+
 function Progress({ tasks }) {
   const active = tasks.filter((t) => t.status === "running");
   return (
-    <div className="notice" role="status">
+    <div className="notice working" role="status">
       <strong>The agents are working</strong>
       <ul>
         {active.map((t) => <li key={t.id}>{t.agent === "find" ? "Finding businesses" : `${AGENTS[t.agent]} ${t.business}`}</li>)}
@@ -171,7 +185,11 @@ function Lead({ lead, change }) {
 
   return (
     <section className="lead" aria-label={lead.name}>
-      <h2>{lead.name}</h2>
+      <div className="lead-top">
+        <Avatar name={lead.name} />
+        <div><h2>{lead.name}</h2><p className="muted">{lead.address || label(lead)}</p></div>
+        {lead.total != null && <b className="fit">{lead.total}<small>fit</small></b>}
+      </div>
       {profile && <p>{profile.summary}</p>}
       {profile?.off_limits !== "no" && profile?.off_limits_reason && (
         <p className="notice">{profile.off_limits === "yes" ? "Off limits: " : "Might be off limits: "}{profile.off_limits_reason}</p>
@@ -224,7 +242,7 @@ function Lead({ lead, change }) {
           <h3>Score: {lead.total} out of 100</h3>
           <p>{score.summary}</p>
           <dl>{Object.entries(CRITERIA).map(([name, title]) => (
-            <div key={name}><dt>{title}: {score[name].points} of 5</dt><dd>{score[name].reason}</dd></div>))}</dl>
+            <div key={name}><dt>{title}<Dots n={score[name].points} /></dt><dd>{score[name].reason}</dd></div>))}</dl>
         </>
       )}
       {profile && (

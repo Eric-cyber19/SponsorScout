@@ -1,4 +1,8 @@
-:root { color-scheme: light dark; }
-body { font: 16px/1.6 system-ui, sans-serif; margin: 0; }
-main { max-width: 640px; margin: 0 auto; padding: 24px 20px 64px; }
+:root { color-scheme: light dark; --bg: #fff; --ink: #17130f; --link: #c2310f; }
+@media (prefers-color-scheme: dark) { :root { --bg: #131011; --ink: #f8f3ee; --link: #ff9a80; } }
+body { font: 17px/1.65 Figtree, system-ui, sans-serif; margin: 0; background: var(--bg); color: var(--ink); }
+main { max-width: 640px; margin: 0 auto; padding: 48px 20px 80px; }
+h1 { font-size: 44px; line-height: 1.05; letter-spacing: -.03em; }
+h2 { margin-top: 40px; letter-spacing: -.01em; }
+a { color: var(--link); }
 li { margin-bottom: 8px; }
