@@ -101,6 +101,7 @@ def test_two_failures_are_shown_and_do_not_stop_the_rest():
     store, cid = go(Spy('"name": "Big Bank"', times=2), find_count=0)
     assert outcomes(store, cid)["Big Bank"] == "research failed"
     assert outcomes(store, cid)["Corner Cafe"] == "drafted"
+    assert store.campaign(cid)["run_message"].startswith("1 of the businesses")
     assert any("test failure" in (t["error"] or "") for t in store.tasks(cid))
 
 
@@ -155,6 +156,25 @@ def test_a_bad_key_is_explained():
     with pytest.raises(SetupError):
         go(NoKey(), store)
     assert "key" in store.campaign(1)["run_message"]
+
+
+def test_an_account_limit_stops_the_run_and_says_why():
+    class NoMoney(Spy):
+        def ask(self, *, agent, **rest):
+            if agent == "score":
+                self.calls.append(agent)
+                raise anthropic.BadRequestError(
+                    "You have reached your specified API usage limits.", body=None,
+                    response=httpx2.Response(400, request=httpx2.Request("POST", "https://api.anthropic.com")))
+            return super().ask(agent=agent, **rest)
+
+    claude = NoMoney()
+    store, cid = go(claude)
+    campaign = store.campaign(cid)
+    assert campaign["run_status"] == "stopped" and "spending limit" in campaign["run_message"]
+    assert claude.calls.count("score") <= 4  # only the ones already on their way
+    go(Spy(), store, cid)
+    assert store.campaign(cid)["run_status"] == "finished"
 
 
 def test_closing_mid_run_is_recovered(tmp_path):

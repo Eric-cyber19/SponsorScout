@@ -89,5 +89,9 @@ def run(campaign, campaign_id, claude, store, budget):
     except Exception as e:
         store.end_run(campaign_id, "stopped", str(e))
         raise
-    problem = agents.ran_out
-    store.end_run(campaign_id, "stopped" if problem else "finished", problem or "")
+    if agents.ran_out:
+        store.end_run(campaign_id, "stopped", agents.ran_out)
+        return
+    failed = sum("failed" in b["outcome"] for b in store.leads(campaign_id))
+    store.end_run(campaign_id, "finished", f"{failed} of the businesses couldn't be finished. "
+                  "Start the agents again to retry them." if failed else "")
