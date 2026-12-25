@@ -88,7 +88,7 @@ class Agents:
         prompt = json.dumps(payload, indent=1, ensure_ascii=False)
         digest = hashlib.sha256("\n".join([MODELS[agent], instructions, prompt]).encode()).hexdigest()
         task = self.store.queue(self.campaign_id, agent, business, digest, payload)
-        if earlier := self.store.earlier_result(agent, digest):
+        if earlier := self.store.earlier_result(self.campaign_id, agent, digest):
             self.store.update_task(task, status="done", output=json.dumps(earlier), reused=1)
             return earlier
 
@@ -111,11 +111,11 @@ class Agents:
                 return answer
             except (anthropic.AuthenticationError, anthropic.PermissionDeniedError) as e:
                 self.store.update_task(task, status="failed", error=str(e), **vars(usage))
-                raise SetupError("The Claude API refused your key partway through. Check it and start again.")
+                raise SetupError(self.budget.refusal or "The Claude API refused your key partway through. Check it and start again.")
             except (BadAnswer, anthropic.APIError) as e:
                 error = f"{type(e).__name__}: {e}"
                 if message := account_problem(e):
-                    self.ran_out = message
+                    self.ran_out = self.budget.refusal or message
                     self.budget.stopped = True  # every later call would be refused too
                     break
                 if isinstance(e, anthropic.BadRequestError):

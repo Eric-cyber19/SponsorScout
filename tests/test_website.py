@@ -46,7 +46,7 @@ def test_strangers_get_nothing():
     cid = add(site.owner)
     stranger = site.visitor()
     calls = [("GET", "/api/campaigns"), ("POST", "/api/campaigns"), ("POST", "/api/campaigns/open"), ("GET", "/api/people"),
-             ("POST", "/api/people"), ("PATCH", "/api/people/1"), ("PATCH", "/api/leads/1")]
+             ("POST", "/api/people"), ("PATCH", "/api/people/1"), ("PUT", "/api/public"), ("DELETE", "/api/me"), ("POST", "/api/me/link"), ("PATCH", "/api/leads/1")]
     calls += [(m, f"/api/campaigns/{cid}{end}") for m, end in (
         ("GET", ""), ("PUT", ""), ("DELETE", ""), ("POST", "/run"), ("POST", "/stop"), ("GET", "/export.md"), ("GET", "/copy.json"))]
     for method, path in calls:
@@ -57,10 +57,10 @@ def test_strangers_get_nothing():
 
 def test_every_route_was_considered():
     """A new route must be added to the checks here, or be one of the few that are open on purpose."""
-    open_to_all = {"/api/health", "/api/status", "/api/sign-in", "/api/sign-out", "/api/key"}
+    open_to_all = {"/api/health", "/api/status", "/api/sign-in", "/api/sign-out", "/api/key", "/api/start"}
     routes = {r.path for r in Website().app.routes if getattr(r, "path", "").startswith("/api")}
     assert routes - open_to_all == {
-        "/api/people", "/api/people/{person_id}", "/api/campaigns", "/api/campaigns/open", "/api/campaigns/{campaign_id}",
+        "/api/people", "/api/people/{person_id}", "/api/public", "/api/me", "/api/me/link", "/api/campaigns", "/api/campaigns/open", "/api/campaigns/{campaign_id}",
         "/api/campaigns/{campaign_id}/run", "/api/campaigns/{campaign_id}/stop", "/api/leads/{lead_id}",
         "/api/campaigns/{campaign_id}/export.md", "/api/campaigns/{campaign_id}/copy.json"}
 
@@ -107,7 +107,7 @@ def test_a_persons_limit_holds_across_runs_and_deleted_events():
         wait(pat, cid)
         pat.delete(f"/api/campaigns/{cid}")
     assert refused
-    spent = pat.get("/api/status").json()["person"]["spent"]
+    spent = site.store.spent_by(2)
     assert 1 < spent <= 2.0001
 
 
@@ -182,3 +182,154 @@ def test_events_made_before_logins_still_open(tmp_path):
     old.commit()
     old.close()
     assert Store(path).campaigns()[0]["details"]["event_name"] == "Old one"
+
+
+def go_public(site, free_each=1, free_month=10):
+    answer = site.owner.put("/api/public", json={"public": True, "free_each": free_each, "free_month": free_month})
+    assert answer.status_code == 200
+
+
+def newcomer(site):
+    page = site.visitor()
+    assert page.post("/api/start").status_code == 200
+    return page
+
+
+def test_the_public_link_is_closed_until_the_owner_opens_it():
+    site = Website()
+    assert not site.visitor().get("/api/status").json()["public"]
+    assert site.visitor().post("/api/start").status_code == 403
+    settings = {"public": True, "free_each": 100, "free_month": 100}
+    assert site.invite().put("/api/public", json=settings).status_code == 403
+    go_public(site)
+    assert site.visitor().get("/api/status").json()["public"]
+    assert newcomer(site).put("/api/public", json=settings).status_code == 403
+
+
+def test_people_from_the_same_public_link_see_only_their_own_events():
+    site = Website()
+    go_public(site)
+    ann, bob = newcomer(site), newcomer(site)
+    cid, golf = add(ann), add(site.owner, event_name="Owner's event")
+    ann.post(f"/api/campaigns/{cid}/run")
+    lead = wait(ann, cid)["leads"][0]["id"]
+    for other in (bob, site.owner):
+        for method, path in (("GET", ""), ("PUT", ""), ("DELETE", ""), ("POST", "/run"), ("POST", "/stop"),
+                             ("GET", "/export.md"), ("GET", "/copy.json")):
+            assert other.request(method, f"/api/campaigns/{cid}{path}", json=DETAILS if method == "PUT" else None).status_code == 404
+        assert other.patch(f"/api/leads/{lead}", json={"body": "mine now"}).status_code == 404
+    assert bob.get("/api/campaigns").json() == []
+    assert ann.get(f"/api/campaigns/{golf}").status_code == 404
+    assert [c["id"] for c in ann.get("/api/campaigns").json()] == [cid]
+    assert [c["id"] for c in site.owner.get("/api/campaigns").json()] == [golf]
+
+
+def test_the_owner_sees_only_how_many_visitors_there_are():
+    site = Website()
+    go_public(site)
+    newcomer(site)
+    data = site.owner.get("/api/people").json()
+    assert data["visitors"] == 1 and [p["name"] for p in data["people"]] == ["Owner"]
+    assert site.owner.patch("/api/people/2", json={"spend_limit": 50}).status_code == 404
+
+
+def test_one_persons_results_are_never_reused_for_another():
+    claude = Spy()
+    site = Website(claude=claude)
+    ann, bob = site.invite("Ann"), site.invite("Bob")
+    for page in (ann, bob):
+        cid = add(page)
+        page.post(f"/api/campaigns/{cid}/run")
+        assert not any(t["reused"] for t in wait(page, cid)["tasks"])
+
+
+def test_a_private_link_brings_the_events_back_and_replaces_the_old_one():
+    site = Website()
+    go_public(site)
+    ann = newcomer(site)
+    cid = add(ann)
+    first, second = (ann.post("/api/me/link").json()["code"] for _ in range(2))
+    assert site.visitor().post("/api/sign-in", json={"code": first}).status_code == 401
+    phone = site.visitor(second)
+    assert phone.get("/api/campaigns").json()[0]["id"] == cid
+    assert ann.get("/api/campaigns").status_code == 200  # still signed in here
+    assert site.owner.post("/api/me/link").status_code == 403
+
+
+def test_starting_twice_keeps_the_same_events():
+    site = Website()
+    go_public(site)
+    ann = newcomer(site)
+    add(ann)
+    ann.post("/api/start")
+    assert len(ann.get("/api/campaigns").json()) == 1
+
+
+def test_a_visitor_can_delete_everything():
+    site = Website()
+    go_public(site)
+    ann = newcomer(site)
+    cid, code = add(ann), ann.post("/api/me/link").json()["code"]
+    assert ann.delete("/api/me").status_code == 200
+    assert ann.get("/api/campaigns").status_code == 401
+    assert site.visitor().post("/api/sign-in", json={"code": code}).status_code == 401
+    assert site.store.campaign(cid) is None
+    assert newcomer(site).get("/api/campaigns").json() == []
+    assert site.owner.delete("/api/me").status_code == 403
+
+
+def test_a_free_run_finishes_whole_pitches_and_says_what_is_left():
+    site = Website()
+    go_public(site, free_each=1)
+    ann = newcomer(site)
+    cid = add(ann, own_list=[], find_count=10, max_cost=50)
+    ann.post(f"/api/campaigns/{cid}/run")
+    event = wait(ann, cid)
+    assert [b["outcome"] for b in event["leads"]] == ["drafted"] * 2
+    assert "2 businesses" in event["run_message"]
+
+
+def test_free_limits_hold_for_each_visitor_and_for_all_of_them():
+    site = Website(claude=Spy(priced=True))
+    go_public(site, free_each=1.5, free_month=4)
+    pages = [newcomer(site) for _ in range(6)]
+    for _ in range(3):
+        started = []
+        for i, page in enumerate(pages):
+            cid = add(page, max_cost=100, event_when=str(time.time()))
+            page.post(f"/api/campaigns/{cid}/run")
+            started.append((page, cid))
+        for page, cid in started:
+            wait(page, cid)
+    assert all(site.store.spent_by(i) <= 1.5001 for i in range(2, 8))
+    assert 2 < site.store.spent_this_month(visitors_only=True) <= 4.0001
+    refused = pages[-1].post(f"/api/campaigns/{cid}/run")
+    assert refused.status_code == 402 and "free" in refused.json()["detail"]
+    own = add(site.owner)
+    assert site.owner.post(f"/api/campaigns/{own}/run").status_code == 200  # the owner still has room
+    wait(site.owner, own)
+
+
+def test_a_script_cannot_make_endless_visitors_or_events():
+    site = Website()
+    go_public(site)
+    codes = [site.visitor().post("/api/start", headers={"cf-connecting-ip": "1.2.3.4"}).status_code for _ in range(21)]
+    assert codes == [200] * 20 + [429]
+    ann = newcomer(site)
+    for _ in range(10):
+        add(ann)
+    assert ann.post("/api/campaigns", json=DETAILS).status_code == 409
+    assert ann.post("/api/sign-in", content=b"x" * 600_000).status_code == 413
+    assert ann.post("/api/sign-in", content=iter([b"x"])).status_code == 413  # size not declared
+
+
+def test_a_site_made_before_the_public_link_still_opens(tmp_path):
+    import sqlite3
+    path = tmp_path / "site.db"
+    old = sqlite3.connect(path)
+    old.execute("CREATE TABLE people (id INTEGER PRIMARY KEY, name TEXT NOT NULL, code_hash TEXT NOT NULL UNIQUE, "
+                "spend_limit REAL NOT NULL, is_owner INTEGER NOT NULL DEFAULT 0, active INTEGER NOT NULL DEFAULT 1, created TEXT)")
+    old.execute("INSERT INTO people (name, code_hash, spend_limit, is_owner) VALUES ('Owner', 'x', 0, 1)")
+    old.commit()
+    old.close()
+    assert Store(path).people()[0]["visitor"] == 0

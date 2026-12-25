@@ -8,7 +8,9 @@ from pathlib import Path
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS people (
   id INTEGER PRIMARY KEY, name TEXT NOT NULL, code_hash TEXT NOT NULL UNIQUE,
-  spend_limit REAL NOT NULL, is_owner INTEGER NOT NULL DEFAULT 0, active INTEGER NOT NULL DEFAULT 1, created TEXT);
+  spend_limit REAL NOT NULL, is_owner INTEGER NOT NULL DEFAULT 0, active INTEGER NOT NULL DEFAULT 1, created TEXT,
+  visitor INTEGER NOT NULL DEFAULT 0);  -- 1: came in by the public link, without an invite
+CREATE TABLE IF NOT EXISTS settings (name TEXT PRIMARY KEY, value REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS sessions (
   token_hash TEXT PRIMARY KEY, person_id INTEGER NOT NULL REFERENCES people(id) ON DELETE CASCADE, expires TEXT NOT NULL);
 -- Kept apart from tasks, so deleting an event never gives anyone their money back.
@@ -48,10 +50,15 @@ class OutOfBudget(Exception):
 
 
 class Budget:
-    """Money for one run. Set aside before each call, so parallel calls can't all slip past the cap."""
+    """Money for one run. Set aside before each call, so parallel calls can't all slip past the cap.
 
-    def __init__(self, cap: float):
+    visitor: the person came by the public link.
+    refusal: what to say, instead of the usual advice, if the Claude account behind the run has no money left.
+    """
+
+    def __init__(self, cap: float, visitor=False, refusal=None):
         self.cap, self.spent, self.reserved, self.stopped = cap, 0.0, 0.0, False
+        self.visitor, self.refusal = visitor, refusal
         self.lock = threading.Lock()
 
     def reserve(self, amount):
@@ -79,6 +86,8 @@ class Store:
         self.db.executescript(SCHEMA)
         if "person_id" not in {c["name"] for c in self.db.execute("PRAGMA table_info(campaigns)")}:
             self.db.execute("ALTER TABLE campaigns ADD COLUMN person_id INTEGER NOT NULL DEFAULT 0")  # made before logins
+        if "visitor" not in {c["name"] for c in self.db.execute("PRAGMA table_info(people)")}:
+            self.db.execute("ALTER TABLE people ADD COLUMN visitor INTEGER NOT NULL DEFAULT 0")  # made before the public link
         self.lock = threading.RLock()
         # Nothing can still be running when the program has only just started.
         self._write("UPDATE campaigns SET run_status='stopped', run_message='SponsorScout was closed during the run. "
@@ -121,9 +130,9 @@ class Store:
         self._write("DELETE FROM campaigns WHERE id=?", campaign_id)
 
     # People and money, used only when SponsorScout runs as a website
-    def add_person(self, name, code_hash, spend_limit, is_owner=False):
-        return self._write("INSERT INTO people (name, code_hash, spend_limit, is_owner, created) VALUES (?,?,?,?,?)",
-                           name, code_hash, spend_limit, int(is_owner), _now()).lastrowid
+    def add_person(self, name, code_hash, spend_limit, is_owner=False, visitor=False):
+        return self._write("INSERT INTO people (name, code_hash, spend_limit, is_owner, visitor, created) "
+                           "VALUES (?,?,?,?,?,?)", name, code_hash, spend_limit, int(is_owner), int(visitor), _now()).lastrowid
 
     def set_owner(self, code_hash):
         """There is one owner. A new owner code replaces the old one and signs the owner out everywhere."""
@@ -134,8 +143,12 @@ class Store:
             self.update_person(owner[0]["id"], code_hash=code_hash)
 
     def people(self):
+        """Everyone with an invite. People who came by the public link are never listed."""
         return self._rows("SELECT p.*, COALESCE((SELECT SUM(cost) FROM spending WHERE person_id=p.id), 0) AS spent "
-                          "FROM people p ORDER BY p.id")
+                          "FROM people p WHERE visitor=0 ORDER BY p.id")
+
+    def visitor_count(self):
+        return self._rows("SELECT COUNT(*) AS n FROM people WHERE visitor=1 AND active=1")[0]["n"]
 
     def person_by_code(self, code_hash):
         rows = self._rows("SELECT * FROM people WHERE code_hash=? AND active=1", code_hash)
@@ -145,6 +158,22 @@ class Store:
         self._write(f"UPDATE people SET {', '.join(f'{k}=?' for k in fields)} WHERE id=?", *fields.values(), person_id)
         if "code_hash" in fields or not fields.get("active", 1):
             self._write("DELETE FROM sessions WHERE person_id=?", person_id)
+
+    def replace_code(self, person_id, code_hash):
+        """The old link stops working. Browsers already signed in stay signed in."""
+        self._write("UPDATE people SET code_hash=? WHERE id=?", code_hash, person_id)
+
+    def erase_person(self, person_id, code_hash):
+        """Delete their events and lock the account. The row stays, so its number is never given to someone else."""
+        self._write("DELETE FROM campaigns WHERE person_id=?", person_id)
+        self.update_person(person_id, name="", code_hash=code_hash, active=0)
+
+    def settings(self):
+        return {r["name"]: r["value"] for r in self._rows("SELECT * FROM settings")}
+
+    def save_settings(self, values: dict):
+        for name, value in values.items():
+            self._write("INSERT OR REPLACE INTO settings VALUES (?,?)", name, float(value))
 
     def add_session(self, token_hash, person_id, expires):
         self._write("DELETE FROM sessions WHERE expires < ?", _now())
@@ -165,8 +194,9 @@ class Store:
     def spent_by(self, person_id):
         return self._rows("SELECT COALESCE(SUM(cost), 0) AS s FROM spending WHERE person_id=?", person_id)[0]["s"]
 
-    def spent_this_month(self):
-        return self._rows("SELECT COALESCE(SUM(cost), 0) AS s FROM spending WHERE month=?", _now()[:7])[0]["s"]
+    def spent_this_month(self, visitors_only=False):
+        only = " AND person_id IN (SELECT id FROM people WHERE visitor=1)" if visitors_only else ""
+        return self._rows(f"SELECT COALESCE(SUM(cost), 0) AS s FROM spending WHERE month=?{only}", _now()[:7])[0]["s"]
 
     # Businesses
     def leads(self, campaign_id):
@@ -210,9 +240,12 @@ class Store:
         fields["updated"] = _now()
         self._write(f"UPDATE tasks SET {', '.join(f'{k}=?' for k in fields)} WHERE id=?", *fields.values(), task_id)
 
-    def earlier_result(self, agent, input_hash):
-        rows = self._rows("SELECT output FROM tasks WHERE agent=? AND input_hash=? AND status='done' "
-                          "ORDER BY id DESC LIMIT 1", agent, input_hash)
+    def earlier_result(self, campaign_id, agent, input_hash):
+        """The same person's last answer to the same question. Never someone else's."""
+        rows = self._rows("SELECT t.output FROM tasks t JOIN campaigns c ON c.id=t.campaign_id "
+                          "WHERE t.agent=? AND t.input_hash=? AND t.status='done' "
+                          "AND c.person_id=(SELECT person_id FROM campaigns WHERE id=?) ORDER BY t.id DESC LIMIT 1",
+                          agent, input_hash, campaign_id)
         return json.loads(rows[0]["output"]) if rows else None
 
     def tasks(self, campaign_id):

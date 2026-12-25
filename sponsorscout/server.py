@@ -1,7 +1,8 @@
 """The web page. It has no way to send a message to a business.
 
 It runs in one of two ways. On your own computer it only listens to that computer and needs no login.
-As a website (when `site` is given) everyone needs an invite, sees only their own events, and has a spending limit.
+As a website (when `site` is given) people sign in or start from the public link, see only their own events, and
+have spending limits. Nobody can see anyone else's events, and that includes the owner.
 """
 import threading
 from pathlib import Path
@@ -22,7 +23,10 @@ from .store import Budget, Store
 
 WEB = Path(__file__).parent / "web"
 ON_THIS_COMPUTER = {"id": 0, "name": "", "is_owner": 1}
-SMALLEST_RUN = 0.50  # less than this can't finish anything useful
+SMALLEST_RUN = 0.65  # less than this can't finish anything useful
+PER_BUSINESS = 0.40  # set aside for each one on a visitor's free run, so it ends with whole pitches
+MOST_RUNS = 6  # at once, for everyone, so a small server keeps up
+LARGEST_REQUEST = 500_000  # bytes
 Text = Annotated[str, Field(max_length=10_000)]
 Status = Literal["to review", "approved", "rejected", "sent", "said yes", "said no"]
 
@@ -52,6 +56,12 @@ class Invite(BaseModel):
 class PersonChange(BaseModel):
     spend_limit: float | None = Field(None, ge=0, le=1000)
     active: bool | None = None
+
+
+class PublicSettings(BaseModel):
+    public: bool
+    free_each: float = Field(ge=0, le=100)
+    free_month: float = Field(ge=0, le=1000)
 
 
 class SavedLead(BaseModel):
@@ -86,6 +96,7 @@ def create_app(store: Store, demo=None, site: access.Site | None = None):
     app = FastAPI(title="SponsorScout", docs_url=None, redoc_url=None, openapi_url=None)
     budgets: dict[int, Budget] = {}
     starting = threading.Lock()
+    new_visitors = access.NewVisitors()
     if site:
         store.set_owner(access.hashed(site.owner_code))
 
@@ -94,6 +105,9 @@ def create_app(store: Store, demo=None, site: access.Site | None = None):
         # Another website open in the same browser can't add this header, so it can't change anything here.
         if request.method not in ("GET", "HEAD") and request.headers.get("x-sponsorscout") != "1":
             return JSONResponse({"detail": "Not allowed."}, 403)
+        size = request.headers.get("content-length", "0")
+        if "transfer-encoding" in request.headers or not size.isdigit() or int(size) > LARGEST_REQUEST:
+            return JSONResponse({"detail": "That's too large."}, 413)
         response = await call_next(request)
         response.headers["Content-Security-Policy"] = "default-src 'self'; img-src data:; frame-ancestors 'none'"
         response.headers["X-Content-Type-Options"] = "nosniff"
@@ -118,7 +132,7 @@ def create_app(store: Store, demo=None, site: access.Site | None = None):
         token = request.cookies.get(access.COOKIE)
         person = token and store.person_by_session(access.hashed(token))
         if not person:
-            raise HTTPException(401, "Open your invite link to sign in.")
+            raise HTTPException(401, "Sign in again to continue.")
         return person
 
     def owner_only(person=Depends(signed_in)):
@@ -128,7 +142,7 @@ def create_app(store: Store, demo=None, site: access.Site | None = None):
 
     def local_only():
         if site:
-            raise HTTPException(403, "The website's API key is set by its owner.")
+            raise HTTPException(403, "Not used on the website.")
 
     Person = Annotated[dict, Depends(signed_in)]
 
@@ -148,9 +162,17 @@ def create_app(store: Store, demo=None, site: access.Site | None = None):
             raise HTTPException(409, "The agents are still working. Stop them first, or wait until they finish.")
         return campaign
 
-    def work(campaign, campaign_id, claude, budget):
+    def room_for_one_more(person):
+        if person.get("visitor") and len(store.campaigns(person["id"])) >= access.EVENTS_PER_VISITOR:
+            raise HTTPException(409, f"You can keep {access.EVENTS_PER_VISITOR} events. Delete one to add another.")
+
+    def set_cookie(response, token, days):
+        response.set_cookie(access.COOKIE, token, max_age=days * 86400, httponly=True,
+                            secure=site.secure_cookie, samesite="strict")
+
+    def work(campaign, campaign_id, claude, budget, most, note):
         try:
-            run(campaign, campaign_id, claude, store, budget)
+            run(campaign, campaign_id, claude, store, budget, most, note)
         except SetupError:
             pass  # already saved as the run's message, which the page shows
         finally:
@@ -162,14 +184,17 @@ def create_app(store: Store, demo=None, site: access.Site | None = None):
 
     @app.get("/api/status")
     def status(request: Request):
-        answer = {"demo": bool(demo), "hosted": bool(site), "has_key": bool(demo or keys.get()), "person": None}
+        answer = {"demo": bool(demo), "hosted": bool(site), "has_key": bool(demo or keys.get()), "person": None,
+                  "public": bool(site and access.public_settings(store)["public"])}
         try:
             person = signed_in(request)
         except HTTPException:
             return answer
         if site:
+            left, why = access.money_left(store, site, person, list(budgets.values()))
             answer["person"] = {"name": person["name"], "is_owner": bool(person["is_owner"]),
-                                "spent": store.spent_by(person["id"]), "spend_limit": person["spend_limit"]}
+                                "visitor": bool(person["visitor"]), "left": max(0, left),
+                                "out_of_money": why if left < SMALLEST_RUN else ""}
         return answer
 
     @app.post("/api/key", dependencies=[Depends(local_only)])
@@ -187,11 +212,48 @@ def create_app(store: Store, demo=None, site: access.Site | None = None):
 
     @app.post("/api/sign-in")
     def sign_in(body: Code, response: Response):
-        token = access.sign_in(store, body.code) if site else None
-        if not token:
-            raise HTTPException(401, "That invite doesn't work. Ask for a new one.")
-        response.set_cookie(access.COOKIE, token, max_age=access.SESSION_DAYS * 86400, httponly=True,
-                            secure=site.secure_cookie, samesite="strict")
+        session = access.sign_in(store, body.code) if site else None
+        if not session:
+            raise HTTPException(401, "That link or code doesn't work.")
+        set_cookie(response, *session)
+        return {}
+
+    @app.post("/api/start")
+    def start_from_public_link(request: Request, response: Response):
+        """Give someone new their own private space. No name, email or password."""
+        if not site or not access.public_settings(store)["public"]:
+            raise HTTPException(403, "This website isn't open to new people right now.")
+        try:
+            signed_in(request)
+            return {}  # they already have one
+        except HTTPException:
+            pass
+        if not new_visitors.allow(request.headers.get("cf-connecting-ip")):  # set by the host, not by the visitor
+            raise HTTPException(429, "Too many new people today. Try again tomorrow.")
+        set_cookie(response, access.add_visitor(store), access.VISITOR_SESSION_DAYS)
+        return {}
+
+    def guest(person=Depends(signed_in)):
+        if not site or person["is_owner"]:
+            raise HTTPException(403, "The owner signs in with the owner code.")
+        return person
+
+    Guest = Annotated[dict, Depends(guest)]
+
+    @app.post("/api/me/link")
+    def my_link(person: Guest):
+        """A new private link back to this person's events. The one before it stops working."""
+        code = access.new_code()
+        store.replace_code(person["id"], access.hashed(code))
+        return {"code": code}
+
+    @app.delete("/api/me")
+    def erase_me(person: Guest, response: Response):
+        with starting:
+            if any(c["run_status"] == "running" for c in store.campaigns(person["id"])):
+                raise HTTPException(409, "The agents are still working. Stop them first, or wait until they finish.")
+            store.erase_person(person["id"], access.hashed(access.new_code()))
+        response.delete_cookie(access.COOKIE)
         return {}
 
     @app.post("/api/sign-out")
@@ -205,7 +267,14 @@ def create_app(store: Store, demo=None, site: access.Site | None = None):
     def people():
         shown = ("id", "name", "is_owner", "active", "spend_limit", "spent")
         return {"people": [{k: p[k] for k in shown} for p in store.people()],
-                "month": store.spent_this_month(), "monthly_limit": site.monthly_limit}
+                "month": store.spent_this_month(), "monthly_limit": site.monthly_limit,
+                "public": access.public_settings(store), "visitors": store.visitor_count(),
+                "visitors_month": store.spent_this_month(visitors_only=True)}
+
+    @app.put("/api/public", dependencies=[Depends(owner_only)])
+    def change_public(body: PublicSettings):
+        store.save_settings(body.model_dump())
+        return people()
 
     @app.post("/api/people", dependencies=[Depends(owner_only)])
     def invite(body: Invite):
@@ -217,6 +286,7 @@ def create_app(store: Store, demo=None, site: access.Site | None = None):
     def change_person(person_id: int, body: PersonChange, owner=Depends(owner_only)):
         if person_id == owner["id"]:
             raise HTTPException(400, "The owner can't be changed here.")
+        found(any(p["id"] == person_id for p in store.people()))
         if fields := body.model_dump(exclude_none=True):
             store.update_person(person_id, **fields)
         return people()
@@ -229,11 +299,13 @@ def create_app(store: Store, demo=None, site: access.Site | None = None):
 
     @app.post("/api/campaigns")
     def add(details: Campaign, person: Person):
+        room_for_one_more(person)
         return {"id": store.add_campaign(details.model_dump(), person["id"])}
 
     @app.post("/api/campaigns/open")
     def open_saved(event: SavedEvent, person: Person):
         """Add an event from a copy saved with "Save a copy"."""
+        room_for_one_more(person)
         campaign_id = store.add_campaign(event.details.model_dump(), person["id"])
         for lead in event.leads:
             fields = lead.model_dump()
@@ -269,18 +341,25 @@ def create_app(store: Store, demo=None, site: access.Site | None = None):
         campaign = Campaign(**not_running(campaign_id, person)["details"])
         claude = demo or Claude(keys.get())
         with starting:  # one at a time, so two starts can't both claim the same money
-            cap = campaign.max_cost
+            budget, most, note = Budget(campaign.max_cost), None, ""
             if site:
+                if len(budgets) >= MOST_RUNS:
+                    raise HTTPException(503, "The agents are busy with other people's events. Try again in a few minutes.")
                 if any(c["run_status"] == "running" for c in store.campaigns(person["id"])):
                     raise HTTPException(409, "The agents are already working for you. Wait until they finish.")
-                left, why = access.money_left(store, site, person, sum(b.cap for b in budgets.values()))
+                left, why = access.money_left(store, site, person, list(budgets.values()))
                 if left < SMALLEST_RUN:
                     raise HTTPException(402, why)
-                cap = min(cap, left)
+                budget = Budget(min(campaign.max_cost, left), visitor=bool(person["visitor"]), refusal=None if person["is_owner"]
+                                else "The website's Claude account can't be used right now. Try again later.")
+                if person["visitor"]:
+                    most = max(1, int((budget.cap - 0.15) / PER_BUSINESS))
+                    note = (f"Your free agent work covers about {most} business{'es' if most > 1 else ''} at a time. "
+                            "Start the agents again to continue, if you have any left.")
             if not store.start_run(campaign_id):
                 raise HTTPException(409, "The agents are already working on this one.")
-            budgets[campaign_id] = Budget(cap)
-        threading.Thread(target=work, args=(campaign, campaign_id, claude, budgets[campaign_id]), daemon=True).start()
+            budgets[campaign_id] = budget
+        threading.Thread(target=work, args=(campaign, campaign_id, claude, budget, most, note), daemon=True).start()
         return {}
 
     @app.post("/api/campaigns/{campaign_id}/stop")

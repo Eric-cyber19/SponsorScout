@@ -11,7 +11,7 @@ const AGENTS = { find: "Finding", research: "Researching", score: "Scoring", dra
 const label = (lead) => (lead.body && lead.status !== "to review" ? sentence(lead.status) : OUTCOMES[lead.outcome]);
 const sentence = (s) => s[0].toUpperCase() + s.slice(1);
 
-export default function Event({ id, needsKey, hosted, onKey }) {
+export default function Event({ id, needsKey, hosted, blocked, onKey }) {
   const [event, setEvent] = useState(null);
   const [error, setError] = useState("");
   const [openId, setOpenId] = useState(null);
@@ -23,6 +23,7 @@ export default function Event({ id, needsKey, hosted, onKey }) {
     const timer = setInterval(load, 1500);
     return () => clearInterval(timer);
   }, [running, load]);
+  useEffect(() => { if (event && !running) onKey(); }, [running, !event]); // the money left may have changed
   if (!event) return <p>{error || "Loading"}</p>;
 
   const act = (path, method) => { setError(""); return api(path, method).then(load, (e) => setError(e.message)); };
@@ -48,7 +49,7 @@ export default function Event({ id, needsKey, hosted, onKey }) {
               <a className="button" href={`#/${id}/edit`}>Edit details</a>
               {leads.length > 0 && <a className="button" href={`/api/campaigns/${id}/export.md`}>Download pitches</a>}
               {leads.length > 0 && <a className="button" href={`/api/campaigns/${id}/copy.json`}>Save a copy</a>}
-              <button className="primary" disabled={needsKey} onClick={() => act(`/campaigns/${id}/run`, "POST")}>
+              <button className="primary" disabled={needsKey || !!blocked} onClick={() => act(`/campaigns/${id}/run`, "POST")}>
                 {event.tasks.length || leads.length ? "Run agents again" : "Start the agents"}
               </button>
             </>}
@@ -58,6 +59,7 @@ export default function Event({ id, needsKey, hosted, onKey }) {
       {needsKey && !running && (hosted
         ? <p className="notice">The agents can't start yet, because the website has no API key. Its owner needs to add one.</p>
         : <KeyForm onSaved={onKey} />)}
+      {blocked && !running && <p className="notice">{blocked}</p>}
       {error && <p className="error" role="alert">{error}</p>}
       {event.run_message && <p className="notice">{event.run_message}</p>}
       {running && <Progress tasks={event.tasks} />}

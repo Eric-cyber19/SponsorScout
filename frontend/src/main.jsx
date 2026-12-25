@@ -3,7 +3,7 @@ import { createRoot } from "react-dom/client";
 import { api } from "./api.js";
 import Details from "./Details.jsx";
 import Event from "./Event.jsx";
-import People, { SignIn } from "./People.jsx";
+import People, { Me, SignIn } from "./People.jsx";
 import "./style.css";
 
 function useHash() {
@@ -26,15 +26,16 @@ function App() {
   if (!status) return null;
   if (status.hosted && (!status.person || id === "join")) {
     const code = id === "join" ? decodeURIComponent(page || "") : "";
-    return <main><SignIn key={code} code={code} onDone={refresh} /></main>;
+    return <main><SignIn key={code} code={code} open={status.public} onDone={refresh} /></main>;
   }
   const { person } = status;
 
-  let view = <Events />;
+  let view = <Events visitor={person?.visitor} />;
   if (id === "people" && person?.is_owner) view = <People />;
+  else if (id === "me" && person && !person.is_owner) view = <Me person={person} onLeave={refresh} />;
   else if (id === "new") view = <Details key="new" />;
   else if (id && page === "edit") view = <Details key={id} id={id} />;
-  else if (id) view = <Event key={id} id={id} needsKey={!status.has_key} hosted={status.hosted} onKey={refresh} />;
+  else if (id) view = <Event key={id} id={id} needsKey={!status.has_key} hosted={status.hosted} blocked={person?.out_of_money} onKey={refresh} />;
 
   return (
     <>
@@ -47,15 +48,15 @@ function App() {
         )}
         {person?.is_owner && <a href="#/people">People</a>}
         {person && !person.is_owner && (
-          <span className="muted">${Math.max(0, person.spend_limit - person.spent).toFixed(2)} left to spend</span>)}
-        {person && <button className="link" onClick={() => api("/sign-out", "POST").then(refresh)}>Sign out</button>}
+          <><span className="muted">${person.left.toFixed(2)} left</span><a href="#/me">Your link</a></>)}
+        {person && !person.visitor && <button className="link" onClick={() => api("/sign-out", "POST").then(refresh)}>Sign out</button>}
       </header>
       <main>{view}</main>
     </>
   );
 }
 
-function Events() {
+function Events({ visitor }) {
   const [events, setEvents] = useState(null);
   const [error, setError] = useState("");
   useEffect(() => { api("/campaigns").then(setEvents).catch((e) => setError(e.message)); }, []);
@@ -88,6 +89,10 @@ function Events() {
             and draft a message to each one.</p>
           <p>Nothing is ever sent. You review the messages and send them yourself.</p>
         </div>
+      )}
+      {visitor && events?.length > 0 && (
+        <p className="notice">Only this browser can open your events. <a href="#/me">Save your private link</a> to
+          open them on another device, or if this browser's data is cleared.</p>
       )}
       <ul className="events">
         {events?.map((e) => (

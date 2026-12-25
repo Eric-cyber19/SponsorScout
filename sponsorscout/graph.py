@@ -17,17 +17,23 @@ class State(TypedDict, total=False):
     scored: Annotated[list[dict], operator.add]
 
 
-def build(agents: Agents, store, campaign_id):
+def build(agents: Agents, store, campaign_id, most=None):
     campaign = agents.campaign
 
     def find(state):
         store.sync_own_list(campaign_id, campaign.own_businesses())
         have = store.leads(campaign_id)
         missing = campaign.find_count - sum(b["origin"] == "found" for b in have)
+        if most is not None:
+            missing = min(missing, most - sum(unfinished(b) for b in have))
         if missing > 0:
             for lead in agents.find(missing, [b["name"] for b in have]):
                 store.add_lead(campaign_id, "found", lead)
-        return {"leads": [b for b in store.leads(campaign_id) if untouched(b)]}
+        leads = [b for b in store.leads(campaign_id) if untouched(b)]
+        if most is not None:
+            later = [b["id"] for b in leads if unfinished(b)][most:]
+            leads = [b for b in leads if b["id"] not in later]
+        return {"leads": leads}
 
     def save(lead, **fields):
         # The user may have edited or decided on this one while the agents were working.
@@ -80,18 +86,29 @@ def build(agents: Agents, store, campaign_id):
     return g.compile()
 
 
-def run(campaign, campaign_id, claude, store, budget):
-    """Run the whole swarm once and record how it ended. Never raises for problems the user can fix."""
+def unfinished(lead):
+    return untouched(lead) and (lead["outcome"] == "waiting" or "failed" in lead["outcome"])
+
+
+def run(campaign, campaign_id, claude, store, budget, most=None, note=""):
+    """Run the whole swarm once and record how it ended. Never raises for problems the user can fix.
+
+    most: work on at most this many new businesses. note: what to say if that left some out."""
     try:
         claude.check()
         agents = Agents(claude, store, budget, campaign, campaign_id)
-        build(agents, store, campaign_id).invoke({}, {"max_concurrency": PARALLEL})
+        build(agents, store, campaign_id, most).invoke({}, {"max_concurrency": PARALLEL})
     except Exception as e:
         store.end_run(campaign_id, "stopped", str(e))
         raise
     if agents.ran_out:
         store.end_run(campaign_id, "stopped", agents.ran_out)
         return
-    failed = sum("failed" in b["outcome"] for b in store.leads(campaign_id))
+    leads = store.leads(campaign_id)
+    if most is not None and (sum(b["origin"] == "found" for b in leads) < campaign.find_count
+                             or any(b["outcome"] == "waiting" for b in leads)):
+        store.end_run(campaign_id, "finished", note)
+        return
+    failed = sum("failed" in b["outcome"] for b in leads)
     store.end_run(campaign_id, "finished", f"{failed} of the businesses couldn't be finished. "
                   "Start the agents again to retry them." if failed else "")
