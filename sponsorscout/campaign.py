@@ -1,9 +1,14 @@
 """What the user types in: who they are, the event, and what they want from sponsors."""
 import re
 
+from typing import Annotated
+
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 from .models import CRITERIA
+
+
+Line = Annotated[str, Field(max_length=500)]
 
 
 class Weights(BaseModel):
@@ -24,33 +29,33 @@ class Weights(BaseModel):
 class Campaign(BaseModel):
     # Who is asking
     organization: str = Field(min_length=1, max_length=200)
-    about: str = ""
+    about: str = Field("", max_length=1000)
     sender_name: str = Field(min_length=1, max_length=100)
-    sender_title: str = ""
-    phone: str = ""
+    sender_title: str = Field("", max_length=100)
+    phone: str = Field("", max_length=50)
     area: str = Field(min_length=1, max_length=300)
 
     # The event
     event_name: str = Field(min_length=1, max_length=200)
-    event_when: str = ""
-    event_details: str = ""
+    event_when: str = Field("", max_length=200)
+    event_details: str = Field("", max_length=2000)
     audience: str = Field(min_length=1, max_length=500)
 
     # What is being traded
     needs: str = Field(min_length=1, max_length=1000)
-    offers: list[str] = Field(min_length=1)
-    past_sponsors: list[str] = []
+    offers: list[Line] = Field(min_length=1, max_length=20)
+    past_sponsors: list[Line] = Field([], max_length=40)
 
     # Which sponsors
-    sponsor_kinds: str = ""
+    sponsor_kinds: str = Field("", max_length=500)
     find_count: int = Field(10, ge=0, le=30)
-    own_list: list[str] = []  # "Name | why it fits | what to ask for", the last two optional
-    own_list_note: str = ""
+    own_list: list[Line] = Field([], max_length=40)  # "Name | why it fits | what to ask for", the last two optional
+    own_list_note: str = Field("", max_length=1000)
 
     # Rules
-    never_approach: list[str] = []
-    policy: list[str] = []
-    flag_words: list[str] = []
+    never_approach: list[Line] = Field([], max_length=40)
+    policy: list[Line] = Field([], max_length=40)
+    flag_words: list[Line] = Field([], max_length=40)
 
     # Limits
     weights: Weights = Weights()

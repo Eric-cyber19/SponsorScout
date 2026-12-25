@@ -118,6 +118,7 @@ class Agents:
                     break  # the same request would be refused again
             finally:
                 self.budget.settle(RESERVE[agent], usage.cost - before)
+                self.store.add_spending(self.campaign_id, usage.cost - before)
         self.store.update_task(task, status="failed", error=error, **vars(usage))
         return None
 

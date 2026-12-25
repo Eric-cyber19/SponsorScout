@@ -24,6 +24,19 @@ python3 -m venv .venv
 ```
 Add `--demo` to either one to try it free and offline with placeholder text.
 
+## Put it online for other people
+`render.yaml` sets it up as a website at https://render.com. Your API key pays for everyone, so access is by invite only.
+
+1. At Render, choose **New > Blueprint** and pick this repository.
+2. Paste your Claude API key when it asks for `SPONSORSCOUT_API_KEY`.
+3. When it's live, open the service's **Environment** page and copy `SPONSORSCOUT_OWNER_CODE`. Sign in on the website with it.
+4. Under **People**, create an invite link for each person.
+
+- Each person has a total spending limit, and `SPONSORSCOUT_MONTHLY_LIMIT` covers everyone together. Deleting an event doesn't reset either one.
+- People see only their own events. Whoever runs the Render account can reach the database.
+- Costs are estimated from Claude's token counts, so also set a spending limit in the Claude Console.
+- To move an event between copies of SponsorScout, use **Save a copy** and **Open a saved copy**.
+
 ## How it works
 1. **Finder** searches the web for businesses that fit. You can also list your own, or do both.
 2. **Research agent** writes a sourced profile of each business. Facts and businesses whose link never showed up in the search results are dropped.

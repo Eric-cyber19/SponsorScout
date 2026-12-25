@@ -11,7 +11,7 @@ const AGENTS = { find: "Finding", research: "Researching", score: "Scoring", dra
 const label = (lead) => (lead.body && lead.status !== "to review" ? sentence(lead.status) : OUTCOMES[lead.outcome]);
 const sentence = (s) => s[0].toUpperCase() + s.slice(1);
 
-export default function Event({ id, needsKey, onKey }) {
+export default function Event({ id, needsKey, hosted, onKey }) {
   const [event, setEvent] = useState(null);
   const [error, setError] = useState("");
   const [openId, setOpenId] = useState(null);
@@ -46,7 +46,8 @@ export default function Event({ id, needsKey, onKey }) {
             ? <button onClick={() => act(`/campaigns/${id}/stop`, "POST")}>Stop</button>
             : <>
               <a className="button" href={`#/${id}/edit`}>Edit details</a>
-              {leads.length > 0 && <a className="button" href={`/api/campaigns/${id}/export.md`}>Download</a>}
+              {leads.length > 0 && <a className="button" href={`/api/campaigns/${id}/export.md`}>Download pitches</a>}
+              {leads.length > 0 && <a className="button" href={`/api/campaigns/${id}/copy.json`}>Save a copy</a>}
               <button className="primary" disabled={needsKey} onClick={() => act(`/campaigns/${id}/run`, "POST")}>
                 {event.tasks.length || leads.length ? "Run agents again" : "Start the agents"}
               </button>
@@ -54,7 +55,9 @@ export default function Event({ id, needsKey, onKey }) {
         </div>
       </div>
 
-      {needsKey && !running && <KeyForm onSaved={onKey} />}
+      {needsKey && !running && (hosted
+        ? <p className="notice">The agents can't start yet, because the website has no API key. Its owner needs to add one.</p>
+        : <KeyForm onSaved={onKey} />)}
       {error && <p className="error" role="alert">{error}</p>}
       {event.run_message && <p className="notice">{event.run_message}</p>}
       {running && <Progress tasks={event.tasks} />}

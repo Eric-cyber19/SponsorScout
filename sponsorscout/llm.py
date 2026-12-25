@@ -66,7 +66,7 @@ class Claude:
             except anthropic.NotFoundError:
                 raise SetupError(f"Claude has no model called {model}. Check MODELS in llm.py.")
             except (anthropic.AuthenticationError, anthropic.PermissionDeniedError, TypeError):
-                raise SetupError(f"The Claude API didn't accept your key. Check it and try again.")
+                raise SetupError(f"The Claude API didn't accept the API key.")
             except anthropic.APIConnectionError:
                 raise SetupError("Couldn't reach the Claude API. Check your internet connection.")
 

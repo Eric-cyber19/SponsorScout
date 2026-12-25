@@ -1,0 +1,25 @@
+# Puts SponsorScout online at render.com. Costs about $7.25 a month there, plus AI use on your Claude API key.
+services:
+  - type: web
+    name: sponsorscout
+    runtime: python
+    plan: 0.5c-512mb
+    buildCommand: pip install -r requirements.txt
+    startCommand: python -m sponsorscout --website
+    healthCheckPath: /api/health
+    autoDeployTrigger: commit
+    disk:
+      name: data
+      mountPath: /var/data
+      sizeGB: 1
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.13.7"
+      - key: SPONSORSCOUT_DATA
+        value: /var/data
+      - key: SPONSORSCOUT_MONTHLY_LIMIT # dollars of AI use for everyone together
+        value: "25"
+      - key: SPONSORSCOUT_OWNER_CODE # sign in with this; find it under Environment
+        generateValue: true
+      - key: SPONSORSCOUT_API_KEY # Render asks for it once, during setup
+        sync: false

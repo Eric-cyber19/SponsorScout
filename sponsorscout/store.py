@@ -6,8 +6,16 @@ from datetime import datetime
 from pathlib import Path
 
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS people (
+  id INTEGER PRIMARY KEY, name TEXT NOT NULL, code_hash TEXT NOT NULL UNIQUE,
+  spend_limit REAL NOT NULL, is_owner INTEGER NOT NULL DEFAULT 0, active INTEGER NOT NULL DEFAULT 1, created TEXT);
+CREATE TABLE IF NOT EXISTS sessions (
+  token_hash TEXT PRIMARY KEY, person_id INTEGER NOT NULL REFERENCES people(id) ON DELETE CASCADE, expires TEXT NOT NULL);
+-- Kept apart from tasks, so deleting an event never gives anyone their money back.
+CREATE TABLE IF NOT EXISTS spending (
+  id INTEGER PRIMARY KEY, person_id INTEGER NOT NULL, cost REAL NOT NULL, month TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS campaigns (
-  id INTEGER PRIMARY KEY, details TEXT NOT NULL, created TEXT,
+  id INTEGER PRIMARY KEY, person_id INTEGER NOT NULL DEFAULT 0, details TEXT NOT NULL, created TEXT,
   run_status TEXT NOT NULL DEFAULT 'not started'
     CHECK (run_status IN ('not started','running','finished','stopped')),
   run_message TEXT NOT NULL DEFAULT '');
@@ -69,6 +77,8 @@ class Store:
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA foreign_keys = ON")
         self.db.executescript(SCHEMA)
+        if "person_id" not in {c["name"] for c in self.db.execute("PRAGMA table_info(campaigns)")}:
+            self.db.execute("ALTER TABLE campaigns ADD COLUMN person_id INTEGER NOT NULL DEFAULT 0")  # made before logins
         self.lock = threading.RLock()
         # Nothing can still be running when the program has only just started.
         self._write("UPDATE campaigns SET run_status='stopped', run_message='SponsorScout was closed during the run. "
@@ -84,15 +94,17 @@ class Store:
             return [dict(r) for r in self.db.execute(sql, args)]
 
     # Campaigns
-    def add_campaign(self, details: dict) -> int:
-        return self._write("INSERT INTO campaigns (details, created) VALUES (?,?)", json.dumps(details), _now()).lastrowid
+    def add_campaign(self, details: dict, person_id=0) -> int:
+        return self._write("INSERT INTO campaigns (person_id, details, created) VALUES (?,?,?)",
+                           person_id, json.dumps(details), _now()).lastrowid
 
-    def campaigns(self):
-        rows = self._rows("SELECT * FROM campaigns ORDER BY id DESC")
+    def campaigns(self, person_id=0):
+        rows = self._rows("SELECT * FROM campaigns WHERE person_id=? ORDER BY id DESC", person_id)
         return [{**r, "details": json.loads(r["details"])} for r in rows]
 
     def campaign(self, campaign_id):
-        return next((c for c in self.campaigns() if c["id"] == campaign_id), None)
+        rows = self._rows("SELECT * FROM campaigns WHERE id=?", campaign_id)
+        return {**rows[0], "details": json.loads(rows[0]["details"])} if rows else None
 
     def save_details(self, campaign_id, details: dict):
         self._write("UPDATE campaigns SET details=? WHERE id=?", json.dumps(details), campaign_id)
@@ -107,6 +119,54 @@ class Store:
 
     def delete_campaign(self, campaign_id):
         self._write("DELETE FROM campaigns WHERE id=?", campaign_id)
+
+    # People and money, used only when SponsorScout runs as a website
+    def add_person(self, name, code_hash, spend_limit, is_owner=False):
+        return self._write("INSERT INTO people (name, code_hash, spend_limit, is_owner, created) VALUES (?,?,?,?,?)",
+                           name, code_hash, spend_limit, int(is_owner), _now()).lastrowid
+
+    def set_owner(self, code_hash):
+        """There is one owner. A new owner code replaces the old one and signs the owner out everywhere."""
+        owner = self._rows("SELECT id, code_hash FROM people WHERE is_owner=1")
+        if not owner:
+            self.add_person("Owner", code_hash, 0, is_owner=True)
+        elif owner[0]["code_hash"] != code_hash:
+            self.update_person(owner[0]["id"], code_hash=code_hash)
+
+    def people(self):
+        return self._rows("SELECT p.*, COALESCE((SELECT SUM(cost) FROM spending WHERE person_id=p.id), 0) AS spent "
+                          "FROM people p ORDER BY p.id")
+
+    def person_by_code(self, code_hash):
+        rows = self._rows("SELECT * FROM people WHERE code_hash=? AND active=1", code_hash)
+        return rows[0] if rows else None
+
+    def update_person(self, person_id, **fields):
+        self._write(f"UPDATE people SET {', '.join(f'{k}=?' for k in fields)} WHERE id=?", *fields.values(), person_id)
+        if "code_hash" in fields or not fields.get("active", 1):
+            self._write("DELETE FROM sessions WHERE person_id=?", person_id)
+
+    def add_session(self, token_hash, person_id, expires):
+        self._write("DELETE FROM sessions WHERE expires < ?", _now())
+        self._write("INSERT INTO sessions VALUES (?,?,?)", token_hash, person_id, expires)
+
+    def end_session(self, token_hash):
+        self._write("DELETE FROM sessions WHERE token_hash=?", token_hash)
+
+    def person_by_session(self, token_hash):
+        rows = self._rows("SELECT p.* FROM people p JOIN sessions s ON s.person_id=p.id "
+                          "WHERE s.token_hash=? AND s.expires > ? AND p.active=1", token_hash, _now())
+        return rows[0] if rows else None
+
+    def add_spending(self, campaign_id, cost):
+        self._write("INSERT INTO spending (person_id, cost, month) SELECT person_id, ?, ? FROM campaigns WHERE id=?",
+                    cost, _now()[:7], campaign_id)
+
+    def spent_by(self, person_id):
+        return self._rows("SELECT COALESCE(SUM(cost), 0) AS s FROM spending WHERE person_id=?", person_id)[0]["s"]
+
+    def spent_this_month(self):
+        return self._rows("SELECT COALESCE(SUM(cost), 0) AS s FROM spending WHERE month=?", _now()[:7])[0]["s"]
 
     # Businesses
     def leads(self, campaign_id):
