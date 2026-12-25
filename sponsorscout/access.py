@@ -87,12 +87,15 @@ def money_left(store, site, person, budgets) -> tuple[float, str]:
     """Dollars of the website's money this person may still use, and what to say when it's gone.
 
     budgets: the runs going on now. All of what they may spend counts as gone."""
-    month = site.monthly_limit - store.spent_this_month() - sum(b.cap - b.spent for b in budgets)
+    # Read what runs still hold before reading what was spent. A cost that lands in between counts twice, never zero times.
+    held = sum(b.cap - b.spent for b in budgets)
+    held_by_visitors = sum(b.cap - b.spent for b in budgets if b.visitor)
+    month = site.monthly_limit - store.spent_this_month() - held
     if person["visitor"]:
         public = public_settings(store)
         own = public["free_each"] - store.spent_by(person["id"])
         everyone = min(month, public["free_month"] - store.spent_this_month(visitors_only=True)
-                       - sum(b.cap - b.spent for b in budgets if b.visitor))
+                       - held_by_visitors)
         if own <= everyone:
             return own, "You've used your free agent work. Everything you have so far stays here."
         return everyone, "This month's free agent work is used up. Come back next month."

@@ -121,8 +121,9 @@ class Agents:
                 if isinstance(e, anthropic.BadRequestError):
                     break  # the same request would be refused again
             finally:
-                self.budget.settle(RESERVE[agent], usage.cost - before)
+                # In this order, so the cost is never missing from both when someone else's limit is checked.
                 self.store.add_spending(self.campaign_id, usage.cost - before)
+                self.budget.settle(RESERVE[agent], usage.cost - before)
         self.store.update_task(task, status="failed", error=error, **vars(usage))
         return None
 
