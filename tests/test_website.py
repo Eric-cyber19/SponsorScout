@@ -1,5 +1,6 @@
 """The hosted version: strangers stay out, people can't see each other's events, and limits hold."""
 import time
+from datetime import date, timedelta
 
 import pytest
 from fastapi.testclient import TestClient
@@ -539,3 +540,49 @@ def test_a_deleted_google_account_starts_empty_next_time(sign):
 
 def test_anyone_can_read_the_privacy_page():
     assert "Deleting it" in Website().visitor().get("/privacy.html").text
+
+
+def test_home_shows_what_is_waiting_on_you():
+    site = Website()
+    ann = site.invite("Ann")
+    cid = add(ann)
+    ann.post(f"/api/campaigns/{cid}/run")
+    lead = next(b for b in wait(ann, cid)["leads"] if b["body"])["id"]
+
+    def waiting():
+        [event] = ann.get("/api/campaigns").json()
+        return [kind for kind, leads in event["to_do"].items() if lead in [b["id"] for b in leads]], event["counts"]
+
+    def change(**fields):
+        return ann.patch(f"/api/leads/{lead}", json=fields).json()
+
+    assert waiting()[0] == ["review"]
+    change(status="approved")
+    assert waiting()[0] == ["send"]
+    assert change(status="sent")["edited"] == 0
+    assert waiting()[0] == [] and waiting()[1]["sent"] == 1  # too soon to follow up
+    site.store.update_lead(lead, sent_on=(date.today() - timedelta(days=6)).isoformat())
+    assert waiting()[0] == []
+    site.store.update_lead(lead, sent_on=(date.today() - timedelta(days=7)).isoformat())
+    assert waiting()[0] == ["follow up"]
+    copy = ann.get(f"/api/campaigns/{cid}/copy.json").json()
+    new = ann.post("/api/campaigns/open", json=copy).json()["id"]
+    assert ann.get("/api/campaigns").json()[0]["to_do"]["follow up"], "a saved copy keeps the day it was sent"
+    ann.delete(f"/api/campaigns/{new}")
+    change(followed_up=True)
+    assert waiting()[0] == []
+    change(status="said yes")
+    assert waiting()[1]["said yes"] == 1 and waiting()[1]["sent"] == 0
+
+
+def test_events_from_before_the_home_page_still_open(tmp_path):
+    path = tmp_path / "old.db"
+    old = Store(path)
+    cid = old.add_campaign(DETAILS)
+    old.add_lead(cid, "yours", {"key": "a", "name": "A", "why": "", "ask": ""})
+    old.update_lead(old.leads(cid)[0]["id"], status="sent", body="Hi")
+    old.db.executescript("ALTER TABLE leads DROP COLUMN sent_on; ALTER TABLE leads DROP COLUMN followed_up;")
+    old.db.close()
+    for _ in range(2):
+        [lead] = Store(path).leads(cid)
+        assert lead["body"] == "Hi" and lead["sent_on"] == date.today().isoformat() and lead["followed_up"] == 0

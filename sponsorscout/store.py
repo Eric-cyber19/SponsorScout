@@ -2,7 +2,7 @@
 import json
 import sqlite3
 import threading
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 
 SCHEMA = """
@@ -33,6 +33,7 @@ CREATE TABLE IF NOT EXISTS leads (
   edited INTEGER NOT NULL DEFAULT 0,
   status TEXT NOT NULL DEFAULT 'to review'
     CHECK (status IN ('to review','approved','rejected','sent','said yes','said no')),
+  sent_on TEXT, followed_up INTEGER NOT NULL DEFAULT 0,  -- the day the user said they sent it
   UNIQUE (campaign_id, key));
 CREATE TABLE IF NOT EXISTS tasks (
   id INTEGER PRIMARY KEY, campaign_id INTEGER NOT NULL REFERENCES campaigns(id) ON DELETE CASCADE,
@@ -92,6 +93,11 @@ class Store:
                              ("recovery_hash", "TEXT"), ("google_id", "TEXT")):
             if column not in have:  # made before the public link or accounts
                 self.db.execute(f"ALTER TABLE people ADD COLUMN {column} {kind}")
+        if "sent_on" not in {c["name"] for c in self.db.execute("PRAGMA table_info(leads)")}:  # made before the home page
+            self.db.execute("ALTER TABLE leads ADD COLUMN sent_on TEXT")
+            self.db.execute("ALTER TABLE leads ADD COLUMN followed_up INTEGER NOT NULL DEFAULT 0")
+            self.db.execute("UPDATE leads SET sent_on=? WHERE status IN ('sent','said yes','said no')", (today(),))
+            self.db.commit()
         self.db.execute("CREATE UNIQUE INDEX IF NOT EXISTS one_account_per_email ON people (email)")
         self.db.execute("CREATE UNIQUE INDEX IF NOT EXISTS one_account_per_google ON people (google_id)")
         self.lock = threading.RLock()
@@ -303,6 +309,10 @@ class Store:
 def untouched(lead):
     """True while the user hasn't edited or decided anything, so the agents may still change it."""
     return lead["status"] == "to review" and not lead["edited"]
+
+
+def today():
+    return date.today().isoformat()
 
 
 def _now():

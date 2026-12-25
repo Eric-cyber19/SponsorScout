@@ -70,6 +70,22 @@ label.button { margin: 0; position: relative; } label.button:focus-within { outl
 .tag { font-size: .9rem; padding: 6px 14px; border-radius: 999px; background: var(--notice); }
 .app > main { width: 100%; max-width: 1180px; margin: 0 auto; padding: 32px 32px 80px; }
 
+.today { display: grid; grid-template-columns: minmax(0, 1.7fr) minmax(260px, 1fr); gap: 28px 40px; margin: 28px 0 48px; align-items: start; }
+.today h2 { margin-bottom: 14px; }
+.todo { list-style: none; margin: 0; padding: 0; border: 1px solid var(--line); border-radius: 28px; }
+.todo li { display: flex; align-items: center; gap: 18px; padding: 18px 20px; } .todo li + li { border-top: 1px solid var(--line); }
+.tile { flex: none; display: grid; place-items: center; width: 84px; height: 84px; border-radius: 22px; } .tile img { width: 56px; }
+.what { flex: 1; min-width: 0; overflow-wrap: anywhere; } .what h3 { margin: 0; } .what p { margin: 3px 0 0; color: var(--muted); }
+.faces { display: flex; align-items: center; margin-top: 10px; }
+.faces .avatar { width: 34px; height: 34px; font-size: .95rem; box-shadow: 0 0 0 3px var(--bg); } .faces .avatar img { width: 22px; }
+.faces .avatar + .avatar { margin-left: -7px; } .faces small { margin-left: 10px; }
+.numbers { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; margin: 0; }
+.numbers > div { display: flex; flex-direction: column-reverse; justify-content: flex-end; padding: 16px 18px; border: 0; border-radius: 22px; background: var(--soft); }
+.numbers dt { font-weight: 500; } .numbers dd { font: 800 2rem/1.1 var(--display); color: var(--ink); }
+.numbers .wide-number { grid-column: 1 / -1; background: #ff6f4e; padding: 22px 24px; } .numbers .wide-number dd { font-size: 4.2rem; line-height: 1; }
+.left { margin-top: 22px; } .left p { margin: 4px 0 0; }
+.app .steps { margin: 28px 0; } .begin { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 20px; }
+
 .events { list-style: none; padding: 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 28px 24px; margin-top: 8px; }
 .events a { display: grid; gap: 2px; color: var(--ink); text-decoration: none; }
 .events strong { font: 700 1.25rem/1.2 var(--display); margin-top: 12px; }
@@ -200,7 +216,7 @@ th, td { text-align: left; padding: 12px 12px 12px 0; border-bottom: 1px solid v
   .side nav { position: fixed; inset: auto 0 0; z-index: 5; grid-auto-flow: column; grid-auto-columns: 1fr; background: var(--panel); border-top: 1px solid var(--line); padding: 6px 8px calc(6px + env(safe-area-inset-bottom)); }
   .side nav a { flex-direction: column; justify-content: center; gap: 2px; font-size: .82rem; min-height: 56px; padding: 6px; }
   .app > main { padding: 16px 20px 48px; }
-  .split { grid-template-columns: minmax(0, 1fr); }
+  .split, .today { grid-template-columns: minmax(0, 1fr); }
   .leads { position: static; max-height: 292px; border: 1px solid var(--line); border-radius: 24px; }
   .lead { padding: 20px 18px; border-radius: 24px; } .banner { padding: 18px 20px; gap: 16px; border-radius: 26px; } fieldset { padding: 8px 18px 14px; }
   .steps { grid-template-columns: minmax(0, 1fr); } .steps li { display: grid; grid-template-columns: 96px minmax(0, 1fr); gap: 2px 18px; padding: 22px; } .steps img { width: 96px; margin: 0; grid-row: 1 / 3; align-self: center; } .steps h3 { font-size: 1.45rem; margin: 0; align-self: end; }
@@ -220,4 +236,6 @@ th, td { text-align: left; padding: 12px 12px 12px 0; border-bottom: 1px solid v
   .tabs button { padding-inline: 14px; }
   .side { flex-wrap: wrap; } .side-end { flex-wrap: wrap; justify-content: flex-end; } .side .tag { white-space: nowrap; } .out svg { flex: none; }
   .side .long { display: none; }
+  .todo li { flex-wrap: wrap; gap: 14px; padding: 16px; } .tile { width: 64px; height: 64px; border-radius: 18px; } .tile img { width: 44px; }
+  .todo .button { width: 100%; }
 }

@@ -13,10 +13,10 @@ const AGENTS = { find: "Finding", research: "Researching", score: "Scoring", dra
 const label = (lead) => (lead.body && lead.status !== "to review" ? sentence(lead.status) : OUTCOMES[lead.outcome]);
 const sentence = (s) => s[0].toUpperCase() + s.slice(1);
 
-export default function Event({ id, needsKey, hosted, blocked, onKey }) {
+export default function Event({ id, leadId, needsKey, hosted, blocked, onKey }) {
   const [event, setEvent] = useState(null);
   const [error, setError] = useState("");
-  const [openId, setOpenId] = useState(null);
+  const [openId, setOpenId] = useState(Number(leadId) || null);
   const load = useCallback(() => api(`/campaigns/${id}`).then(setEvent).catch((e) => setError(e.message)), [id]);
   useEffect(() => { load(); }, [load]);
   const running = event?.run_status === "running";
@@ -139,7 +139,7 @@ function KeyForm({ onSaved }) {
   );
 }
 
-function Avatar({ name }) {
+export function Avatar({ name }) {
   const art = businessArt(name);
   return <span className={`avatar ${tint(name)}`} aria-hidden="true">{art ? <img src={art} alt="" /> : name.replace(/^the /i, "")[0]?.toUpperCase()}</span>;
 }
@@ -219,6 +219,8 @@ function Lead({ lead, change }) {
             {!["to review", "rejected"].includes(lead.status) && (
               <><a className="button" href={mail}>Open in my email</a><button onClick={copy}>Copy text</button></>)}
             {lead.status === "approved" && <button className="primary" onClick={() => save({ status: "sent" })}>I sent it</button>}
+            {lead.status === "sent" && !lead.followed_up && tab === "follow_up" && (
+              <button className="primary" onClick={() => save({ followed_up: true })}>I followed up</button>)}
             {lead.status === "sent" && (
               <><button onClick={() => save({ status: "said yes" })}>They said yes</button>
                 <button onClick={() => save({ status: "said no" })}>They said no</button></>)}

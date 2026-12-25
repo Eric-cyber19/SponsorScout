@@ -7,8 +7,9 @@ have spending limits. Nobody can see anyone else's events, and that includes the
 import re
 import secrets
 import threading
+from datetime import date, timedelta
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Annotated, Literal, get_args
 
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
@@ -21,12 +22,13 @@ from .campaign import Campaign, key as business_key
 from .graph import run
 from .llm import Claude, SetupError
 from .models import Profile, Score
-from .store import Budget, Store
+from .store import Budget, Store, today
 
 WEB = Path(__file__).parent / "web"
 ON_THIS_COMPUTER = {"id": 0, "name": "", "is_owner": 1}
 SMALLEST_RUN = 0.65  # less than this can't finish anything useful
 PER_BUSINESS = 0.40  # set aside for each one on a visitor's free run, so it ends with whole pitches
+FOLLOW_UP_DAYS = 7  # the follow-ups are written for a week later
 MOST_RUNS = 6  # at once, for everyone, so a small server keeps up
 LARGEST_REQUEST = 500_000  # bytes
 Text = Annotated[str, Field(max_length=10_000)]
@@ -44,6 +46,7 @@ class LeadChange(BaseModel):
     follow_up: Text | None = None
     thank_you: Text | None = None
     status: Status | None = None
+    followed_up: bool | None = None
 
 
 class Code(BaseModel):
@@ -129,6 +132,8 @@ class SavedLead(BaseModel):
     checks: list[Text] | None = Field(None, max_length=50)
     edited: int = Field(0, ge=0, le=1)
     status: Status = "to review"
+    sent_on: date | None = None
+    followed_up: int = Field(0, ge=0, le=1)
 
 
 class SavedEvent(BaseModel):
@@ -241,6 +246,7 @@ def create_app(store: Store, demo=None, site: access.Site | None = None):
             answer["person"] = {"name": person["name"], "is_owner": bool(person["is_owner"]),
                                 "email": person["email"],
                                 "has_password": bool(person["password"]), "google": bool(person["google_id"]), "left": max(0, left),
+                                "businesses_left": max(0, int((left - 0.15) / PER_BUSINESS)),
                                 "out_of_money": why if left < SMALLEST_RUN else ""}
         return answer
 
@@ -447,9 +453,20 @@ def create_app(store: Store, demo=None, site: access.Site | None = None):
 
     @app.get("/api/campaigns")
     def campaigns(person: Person):
-        return [{"id": c["id"], "event_name": c["details"]["event_name"], "organization": c["details"]["organization"],
-                 "event_when": c["details"]["event_when"], "run_status": c["run_status"],
-                 "drafts": sum(bool(b["body"]) for b in store.leads(c["id"]))} for c in store.campaigns(person["id"])]
+        """Their events, with what each one is waiting on them for."""
+        week_ago = (date.today() - timedelta(days=FOLLOW_UP_DAYS)).isoformat()
+
+        def summary(c):
+            pitches = [b for b in store.leads(c["id"]) if b["body"]]
+            by_status = {s: [b for b in pitches if b["status"] == s] for s in get_args(Status)}
+            to_do = {"follow up": [b for b in by_status["sent"] if not b["followed_up"] and (b["sent_on"] or week_ago) <= week_ago],
+                     "send": by_status["approved"], "review": by_status["to review"]}
+            return {"id": c["id"], **{k: c["details"][k] for k in ("event_name", "organization", "event_when")},
+                    "run_status": c["run_status"], "drafts": len(pitches),
+                    "counts": {s: len(found) for s, found in by_status.items()},
+                    "to_do": {k: [{"id": b["id"], "name": b["name"]} for b in found] for k, found in to_do.items()}}
+
+        return [summary(c) for c in store.campaigns(person["id"])]
 
     @app.post("/api/campaigns")
     def add(details: Campaign, person: Person):
@@ -462,7 +479,7 @@ def create_app(store: Store, demo=None, site: access.Site | None = None):
         room_for_one_more(person)
         campaign_id = store.add_campaign(event.details.model_dump(), person["id"])
         for lead in event.leads:
-            fields = lead.model_dump()
+            fields = lead.model_dump(mode="json")
             basics = {k: fields.pop(k) for k in ("name", "address", "why", "ask", "source_url")}
             store.add_lead(campaign_id, fields.pop("origin"), {**basics, "key": business_key(lead.name)})
             saved = next(b for b in store.leads(campaign_id) if b["key"] == business_key(lead.name))
@@ -525,10 +542,12 @@ def create_app(store: Store, demo=None, site: access.Site | None = None):
 
     @app.patch("/api/leads/{lead_id}")
     def edit(lead_id: int, change: LeadChange, person: Person):
-        my_lead(lead_id, person)
+        lead = my_lead(lead_id, person)
         fields = change.model_dump(exclude_none=True)
-        if set(fields) - {"status"}:
+        if set(fields) - {"status", "followed_up"}:
             fields["edited"] = 1
+        if fields.get("status") == "sent" and lead["status"] != "sent":
+            fields |= {"sent_on": today(), "followed_up": 0}
         if fields:
             store.update_lead(lead_id, **fields)
         return store.lead(lead_id)
