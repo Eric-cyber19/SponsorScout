@@ -1,9 +1,11 @@
 """The web page. It has no way to send a message to a business.
 
 It runs in one of two ways. On your own computer it only listens to that computer and needs no login.
-As a website (when `site` is given) people sign in or start from the public link, see only their own events, and
+As a website (when `site` is given) people sign in to their account, see only their own events, and
 have spending limits. Nobody can see anyone else's events, and that includes the owner.
 """
+import re
+import secrets
 import threading
 from pathlib import Path
 from typing import Annotated, Literal
@@ -12,7 +14,7 @@ from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import AfterValidator, BaseModel, Field
 
 from . import access, export, keys
 from .campaign import Campaign, key as business_key
@@ -46,6 +48,45 @@ class LeadChange(BaseModel):
 
 class Code(BaseModel):
     code: str = Field(max_length=200)
+
+
+def an_email(text):
+    text = text.strip().lower()
+    if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", text):
+        raise ValueError("That doesn't look like an email address.")
+    return text
+
+
+def a_new_password(text):
+    if len(set(text)) < 5:
+        raise ValueError("That password is too easy to guess.")
+    return text
+
+
+Email = Annotated[str, Field(max_length=254), AfterValidator(an_email)]
+Password = Annotated[str, Field(max_length=200)]
+NewPassword = Annotated[str, Field(min_length=10, max_length=200), AfterValidator(a_new_password)]
+
+
+class SignUp(BaseModel):
+    email: Email
+    password: NewPassword
+
+
+class LogIn(BaseModel):
+    email: Email
+    password: Password
+
+
+class Recover(BaseModel):
+    email: Email
+    recovery_code: str = Field(max_length=100)
+    password: NewPassword
+
+
+class ChangePassword(BaseModel):
+    current: Password
+    password: NewPassword
 
 
 class Invite(BaseModel):
@@ -96,7 +137,7 @@ def create_app(store: Store, demo=None, site: access.Site | None = None):
     app = FastAPI(title="SponsorScout", docs_url=None, redoc_url=None, openapi_url=None)
     budgets: dict[int, Budget] = {}
     starting = threading.Lock()
-    new_visitors = access.NewVisitors()
+    new_accounts, attempts = access.NewAccounts(), access.Attempts()
     if site:
         store.set_owner(access.hashed(site.owner_code))
 
@@ -166,8 +207,8 @@ def create_app(store: Store, demo=None, site: access.Site | None = None):
         if person.get("visitor") and len(store.campaigns(person["id"])) >= access.EVENTS_PER_VISITOR:
             raise HTTPException(409, f"You can keep {access.EVENTS_PER_VISITOR} events. Delete one to add another.")
 
-    def set_cookie(response, token, days):
-        response.set_cookie(access.COOKIE, token, max_age=days * 86400, httponly=True,
+    def set_cookie(response, token):
+        response.set_cookie(access.COOKIE, token, max_age=access.SESSION_DAYS * 86400, httponly=True,
                             secure=site.secure_cookie, samesite="strict")
 
     def work(campaign, campaign_id, claude, budget, most, note):
@@ -193,7 +234,7 @@ def create_app(store: Store, demo=None, site: access.Site | None = None):
         if site:
             left, why = access.money_left(store, site, person, list(budgets.values()))
             answer["person"] = {"name": person["name"], "is_owner": bool(person["is_owner"]),
-                                "visitor": bool(person["visitor"]), "left": max(0, left),
+                                "email": person["email"], "left": max(0, left),
                                 "out_of_money": why if left < SMALLEST_RUN else ""}
         return answer
 
@@ -212,40 +253,97 @@ def create_app(store: Store, demo=None, site: access.Site | None = None):
 
     @app.post("/api/sign-in")
     def sign_in(body: Code, response: Response):
-        session = access.sign_in(store, body.code) if site else None
-        if not session:
+        """With an invite link or the owner's code. Accounts use /api/log-in."""
+        token = access.sign_in(store, body.code) if site else None
+        if not token:
             raise HTTPException(401, "That link or code doesn't work.")
-        set_cookie(response, *session)
+        set_cookie(response, token)
         return {}
 
-    @app.post("/api/start")
-    def start_from_public_link(request: Request, response: Response):
-        """Give someone new their own private space. No name, email or password."""
-        if not site or not access.public_settings(store)["public"]:
-            raise HTTPException(403, "This website isn't open to new people right now.")
+    def hosted_only():
+        if not site:
+            raise HTTPException(403, "Accounts are only used on the website.")
+
+    def address(request):
+        return request.headers.get("cf-connecting-ip")  # set by the host, not by the visitor
+
+    @app.post("/api/sign-up", dependencies=[Depends(hosted_only)])
+    def sign_up(body: SignUp, request: Request, response: Response):
+        """Make an account. Someone who is already signed in by a link keeps their events and gets a password."""
         try:
-            signed_in(request)
-            return {}  # they already have one
+            person = signed_in(request)
         except HTTPException:
-            pass
-        if not new_visitors.allow(request.headers.get("cf-connecting-ip")):  # set by the host, not by the visitor
-            raise HTTPException(429, "Too many new people today. Try again tomorrow.")
-        set_cookie(response, access.add_visitor(store), access.VISITOR_SESSION_DAYS)
+            person = None
+        if person and person["email"]:
+            raise HTTPException(409, "You're already signed in to an account.")
+        if not person and not access.public_settings(store)["public"]:
+            raise HTTPException(403, "This website isn't open to new people right now.")
+        taken = HTTPException(409, "That email already has an account. Sign in instead.")
+        if store.person_by_email(body.email):
+            raise taken
+        if not person and not new_accounts.allow(address(request)):
+            raise HTTPException(429, "Too many new accounts today. Try again tomorrow.")
+        password, recovery, unused = access.scramble(body.password), access.new_recovery_code(), access.hashed(access.new_code())
+        if person:
+            saved = store.save_account(person["id"], body.email, password, access.recovery_hash(recovery),
+                                       None if person["is_owner"] else unused)  # an old link stops working
+        else:
+            person_id = store.add_account(body.email, password, access.recovery_hash(recovery), unused)
+            saved = bool(person_id)
+        if not saved:
+            raise taken
+        if not person:
+            set_cookie(response, access.start_session(store, person_id))
+        return {"recovery_code": recovery}  # shown once; only its hash is kept
+
+    @app.post("/api/log-in", dependencies=[Depends(hosted_only)])
+    def log_in(body: LogIn, request: Request, response: Response):
+        person = checked(body.email, request, lambda p: access.right_password(p, body.password),
+                         "That email and password don't match.")
+        set_cookie(response, access.start_session(store, person["id"]))
         return {}
+
+    @app.post("/api/recover", dependencies=[Depends(hosted_only)])
+    def recover(body: Recover, request: Request, response: Response):
+        """Set a new password with the recovery code, which is then replaced."""
+        person = checked(body.email, request, lambda p: bool(p) and secrets.compare_digest(
+            p["recovery_hash"], access.recovery_hash(body.recovery_code)), "That email and recovery code don't match.")
+        recovery = access.new_recovery_code()
+        store.change_password(person["id"], access.scramble(body.password), access.recovery_hash(recovery))
+        set_cookie(response, access.start_session(store, person["id"]))
+        return {"recovery_code": recovery}
+
+    def checked(email, request, is_right, problem):
+        """The person with this email, if is_right says so. Every wrong try is counted."""
+        if not attempts.allow(email, address(request)):
+            raise HTTPException(429, "Too many tries. Wait 15 minutes, then try again.")
+        person = store.person_by_email(email)
+        if not is_right(person):
+            attempts.failure(email, address(request))
+            raise HTTPException(401, problem)
+        return person
+
+    def account(person=Depends(signed_in)):
+        if not site or not person["email"]:
+            raise HTTPException(403, "Make an account first.")
+        return person
+
+    Account = Annotated[dict, Depends(account)]
+
+    @app.post("/api/me/password")
+    def change_password(body: ChangePassword, person: Account, request: Request, response: Response):
+        checked(person["email"], request, lambda p: access.right_password(p, body.current), "Your current password isn't right.")
+        recovery = access.new_recovery_code()
+        store.change_password(person["id"], access.scramble(body.password), access.recovery_hash(recovery))
+        set_cookie(response, access.start_session(store, person["id"]))
+        return {"recovery_code": recovery}
 
     def guest(person=Depends(signed_in)):
         if not site or person["is_owner"]:
-            raise HTTPException(403, "The owner signs in with the owner code.")
+            raise HTTPException(403, "The owner's account can't be deleted here.")
         return person
 
     Guest = Annotated[dict, Depends(guest)]
-
-    @app.post("/api/me/link")
-    def my_link(person: Guest):
-        """A new private link back to this person's events. The one before it stops working."""
-        code = access.new_code()
-        store.replace_code(person["id"], access.hashed(code))
-        return {"code": code}
 
     @app.delete("/api/me")
     def erase_me(person: Guest, response: Response):

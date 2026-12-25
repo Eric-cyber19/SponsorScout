@@ -46,7 +46,7 @@ def test_strangers_get_nothing():
     cid = add(site.owner)
     stranger = site.visitor()
     calls = [("GET", "/api/campaigns"), ("POST", "/api/campaigns"), ("POST", "/api/campaigns/open"), ("GET", "/api/people"),
-             ("POST", "/api/people"), ("PATCH", "/api/people/1"), ("PUT", "/api/public"), ("DELETE", "/api/me"), ("POST", "/api/me/link"), ("PATCH", "/api/leads/1")]
+             ("POST", "/api/people"), ("PATCH", "/api/people/1"), ("PUT", "/api/public"), ("DELETE", "/api/me"), ("POST", "/api/me/password"), ("PATCH", "/api/leads/1")]
     calls += [(m, f"/api/campaigns/{cid}{end}") for m, end in (
         ("GET", ""), ("PUT", ""), ("DELETE", ""), ("POST", "/run"), ("POST", "/stop"), ("GET", "/export.md"), ("GET", "/copy.json"))]
     for method, path in calls:
@@ -57,10 +57,10 @@ def test_strangers_get_nothing():
 
 def test_every_route_was_considered():
     """A new route must be added to the checks here, or be one of the few that are open on purpose."""
-    open_to_all = {"/api/health", "/api/status", "/api/sign-in", "/api/sign-out", "/api/key", "/api/start"}
+    open_to_all = {"/api/health", "/api/status", "/api/sign-in", "/api/sign-out", "/api/key", "/api/sign-up", "/api/log-in", "/api/recover"}
     routes = {r.path for r in Website().app.routes if getattr(r, "path", "").startswith("/api")}
     assert routes - open_to_all == {
-        "/api/people", "/api/people/{person_id}", "/api/public", "/api/me", "/api/me/link", "/api/campaigns", "/api/campaigns/open", "/api/campaigns/{campaign_id}",
+        "/api/people", "/api/people/{person_id}", "/api/public", "/api/me", "/api/me/password", "/api/campaigns", "/api/campaigns/open", "/api/campaigns/{campaign_id}",
         "/api/campaigns/{campaign_id}/run", "/api/campaigns/{campaign_id}/stop", "/api/leads/{lead_id}",
         "/api/campaigns/{campaign_id}/export.md", "/api/campaigns/{campaign_id}/copy.json"}
 
@@ -189,16 +189,26 @@ def go_public(site, free_each=1, free_month=10):
     assert answer.status_code == 200
 
 
-def newcomer(site):
+PASSWORD = "a good long password"
+
+
+def newcomer(site, email=None):
     page = site.visitor()
-    assert page.post("/api/start").status_code == 200
+    site.emails = getattr(site, "emails", 0) + 1
+    answer = page.post("/api/sign-up", json={"email": email or f"p{site.emails}@example.com", "password": PASSWORD})
+    assert answer.status_code == 200
+    page.recovery = answer.json()["recovery_code"]
     return page
+
+
+def log_in(page, email="ann@example.com", password=PASSWORD, **more):
+    return page.post("/api/log-in", json={"email": email, "password": password}, **more).status_code
 
 
 def test_the_public_link_is_closed_until_the_owner_opens_it():
     site = Website()
     assert not site.visitor().get("/api/status").json()["public"]
-    assert site.visitor().post("/api/start").status_code == 403
+    assert site.visitor().post("/api/sign-up", json={"email": "a@b.co", "password": PASSWORD}).status_code == 403
     settings = {"public": True, "free_each": 100, "free_month": 100}
     assert site.invite().put("/api/public", json=settings).status_code == 403
     go_public(site)
@@ -243,36 +253,104 @@ def test_one_persons_results_are_never_reused_for_another():
         assert not any(t["reused"] for t in wait(page, cid)["tasks"])
 
 
-def test_a_private_link_brings_the_events_back_and_replaces_the_old_one():
+def test_an_account_opens_the_same_events_on_another_device():
     site = Website()
     go_public(site)
-    ann = newcomer(site)
+    ann = newcomer(site, "Ann@Example.com")
     cid = add(ann)
-    first, second = (ann.post("/api/me/link").json()["code"] for _ in range(2))
-    assert site.visitor().post("/api/sign-in", json={"code": first}).status_code == 401
-    phone = site.visitor(second)
+    phone = site.visitor()
+    assert log_in(phone, " ann@example.COM ") == 200
     assert phone.get("/api/campaigns").json()[0]["id"] == cid
-    assert ann.get("/api/campaigns").status_code == 200  # still signed in here
-    assert site.owner.post("/api/me/link").status_code == 403
+    assert log_in(site.visitor(), password="not the password") == 401
+    assert log_in(site.visitor(), "nobody@example.com") == 401
 
 
-def test_starting_twice_keeps_the_same_events():
+def test_bad_sign_ups_are_refused():
     site = Website()
     go_public(site)
-    ann = newcomer(site)
-    add(ann)
-    ann.post("/api/start")
-    assert len(ann.get("/api/campaigns").json()) == 1
+    ann = newcomer(site, "ann@example.com")
+    for email, password, code in (("ann@example.com", PASSWORD, 409), ("ANN@example.com", PASSWORD, 409),
+                                  ("not an email", PASSWORD, 422), ("b@example.com", "short", 422), ("b@example.com", "a" * 12, 422)):
+        assert site.visitor().post("/api/sign-up", json={"email": email, "password": password}).status_code == code
+    assert ann.post("/api/sign-up", json={"email": "two@example.com", "password": PASSWORD}).status_code == 409
+
+
+def test_a_recovery_code_works_once_and_signs_everyone_else_out():
+    site = Website()
+    go_public(site)
+    ann = newcomer(site, "ann@example.com")
+    cid, page = add(ann), site.visitor()
+    body = {"email": "ann@example.com", "password": "another long password"}
+    assert page.post("/api/recover", json={**body, "recovery_code": "WRONG"}).status_code == 401
+    answer = page.post("/api/recover", json={**body, "recovery_code": ann.recovery.lower().replace("-", " ")})
+    assert answer.status_code == 200 and answer.json()["recovery_code"] != ann.recovery
+    assert page.get("/api/campaigns").json()[0]["id"] == cid
+    assert ann.get("/api/campaigns").status_code == 401
+    assert site.visitor().post("/api/recover", json={**body, "recovery_code": ann.recovery}).status_code == 401
+    assert log_in(site.visitor()) == 401 and log_in(site.visitor(), password="another long password") == 200
+
+
+def test_changing_a_password_needs_the_current_one():
+    site = Website()
+    go_public(site)
+    ann, thief = newcomer(site, "ann@example.com"), site.visitor()
+    log_in(thief)
+    new = {"password": "another long password"}
+    assert ann.post("/api/me/password", json={**new, "current": "wrong"}).status_code == 401
+    assert ann.post("/api/me/password", json={**new, "current": PASSWORD}).status_code == 200
+    assert ann.get("/api/campaigns").status_code == 200 and thief.get("/api/campaigns").status_code == 401
+    assert site.invite().post("/api/me/password", json={**new, "current": "x"}).status_code == 403
+
+
+def test_guessing_is_stopped_without_locking_the_real_person_out():
+    site = Website()
+    go_public(site)
+    newcomer(site, "ann@example.com")
+    bad, home = {"cf-connecting-ip": "6.6.6.6"}, {"cf-connecting-ip": "1.1.1.1"}
+    codes = [log_in(site.visitor(), password=f"guess {i}", headers=bad) for i in range(11)]
+    assert codes == [401] * 10 + [429]
+    assert log_in(site.visitor(), headers=bad) == 429
+    assert log_in(site.visitor(), headers=home) == 200
+
+
+def test_people_who_came_by_a_link_can_make_an_account_and_keep_their_events():
+    site = Website()
+    code = site.owner.post("/api/people", json={"name": "Pat", "spend_limit": 5}).json()["code"]
+    pat, golf = site.visitor(code), add(site.owner)
+    cid = add(pat)
+    assert pat.post("/api/sign-up", json={"email": "pat@example.com", "password": PASSWORD}).status_code == 200
+    assert pat.get("/api/campaigns").json()[0]["id"] == cid
+    assert site.visitor().post("/api/sign-in", json={"code": code}).status_code == 401  # the old link is spent
+    assert site.owner.post("/api/sign-up", json={"email": "pat@example.com", "password": PASSWORD}).status_code == 409
+    assert site.owner.post("/api/sign-up", json={"email": "owner@example.com", "password": PASSWORD}).status_code == 200
+    laptop = site.visitor()
+    assert log_in(laptop, "owner@example.com") == 200
+    assert laptop.get("/api/people").status_code == 200 and laptop.get("/api/campaigns").json()[0]["id"] == golf
+    assert site.visitor(OWNER_CODE).get("/api/people").status_code == 200  # the owner code still works
+    site.owner.patch("/api/people/2", json={"active": False})
+    assert log_in(site.visitor(), "pat@example.com") == 401
+
+
+def test_passwords_and_codes_are_never_stored_or_sent_back():
+    site = Website()
+    go_public(site)
+    ann = newcomer(site, "ann@example.com")
+    saved = str(site.store._rows("SELECT * FROM people"))
+    assert PASSWORD not in saved and ann.recovery not in saved
+    for page, path in ((ann, "/api/status"), (site.owner, "/api/people")):
+        text = page.get(path).text
+        assert "$" not in text and "hash" not in text
+    assert "ann@example.com" not in site.owner.get("/api/people").text
 
 
 def test_a_visitor_can_delete_everything():
     site = Website()
     go_public(site)
-    ann = newcomer(site)
-    cid, code = add(ann), ann.post("/api/me/link").json()["code"]
+    ann = newcomer(site, "ann@example.com")
+    cid = add(ann)
     assert ann.delete("/api/me").status_code == 200
     assert ann.get("/api/campaigns").status_code == 401
-    assert site.visitor().post("/api/sign-in", json={"code": code}).status_code == 401
+    assert log_in(site.visitor()) == 401
     assert site.store.campaign(cid) is None
     assert newcomer(site).get("/api/campaigns").json() == []
     assert site.owner.delete("/api/me").status_code == 403
@@ -313,7 +391,8 @@ def test_free_limits_hold_for_each_visitor_and_for_all_of_them():
 def test_a_script_cannot_make_endless_visitors_or_events():
     site = Website()
     go_public(site)
-    codes = [site.visitor().post("/api/start", headers={"cf-connecting-ip": "1.2.3.4"}).status_code for _ in range(21)]
+    codes = [site.visitor().post("/api/sign-up", json={"email": f"bot{i}@example.com", "password": PASSWORD},
+                                       headers={"cf-connecting-ip": "1.2.3.4"}).status_code for i in range(21)]
     assert codes == [200] * 20 + [429]
     ann = newcomer(site)
     for _ in range(10):

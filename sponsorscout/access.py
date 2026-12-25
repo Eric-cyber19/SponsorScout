@@ -1,15 +1,16 @@
 """Who may use the website and how much they may spend. Only used when SponsorScout is hosted."""
 import hashlib
+import hmac
 import os
 import secrets
 import threading
+import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
 COOKIE = "sponsorscout"
 SESSION_DAYS = 30
-VISITOR_SESSION_DAYS = 180
-NEW_PER_ADDRESS, NEW_PER_DAY = 20, 300  # new visitors a day, so a script can't fill the disk
+NEW_PER_ADDRESS, NEW_PER_DAY = 20, 300  # new accounts a day, so a script can't fill the disk
 EVENTS_PER_VISITOR = 10
 PUBLIC = {"public": 0.0, "free_each": 1.0, "free_month": 10.0}  # until the owner changes them
 
@@ -44,8 +45,8 @@ def public_settings(store) -> dict:
     return {**PUBLIC, **store.settings()}
 
 
-class NewVisitors:
-    """Counts today's new visitors. Addresses stay in memory and are dropped at midnight."""
+class NewAccounts:
+    """Counts today's new accounts. Addresses stay in memory and are dropped at midnight."""
 
     def __init__(self):
         self.day, self.total, self.by_address = None, 0, {}
@@ -63,24 +64,74 @@ class NewVisitors:
             return True
 
 
-def add_visitor(store):
-    """A private space for someone who came by the public link. Returns their session token."""
-    return start_session(store, store.add_person("Visitor", hashed(new_code()), 0, visitor=True), VISITOR_SESSION_DAYS)
+class Attempts:
+    """Slows down password guessing. Kept in memory only."""
+    WINDOW = 15 * 60
+    PER_PAIR, PER_EMAIL, PER_ADDRESS = 10, 100, 50  # a stranger's guesses rarely lock the real person out
+
+    def __init__(self):
+        self.failed, self.lock = {}, threading.Lock()
+
+    def _limits(self, email, address):
+        yield ("pair", email, address), self.PER_PAIR
+        yield ("email", email), self.PER_EMAIL
+        if address:
+            yield ("address", address), self.PER_ADDRESS
+
+    def allow(self, email, address):
+        with self.lock:
+            since = time.monotonic() - self.WINDOW
+            self.failed = {k: kept for k, times in self.failed.items() if (kept := [t for t in times if t > since])}
+            return all(len(self.failed.get(k, ())) < most for k, most in self._limits(email, address))
+
+    def failure(self, email, address):
+        with self.lock:
+            for k, _ in self._limits(email, address):
+                self.failed.setdefault(k, []).append(time.monotonic())
 
 
-def start_session(store, person_id, days):
+# scrypt with the settings OWASP recommends. Each one takes 16 MB, so only a few at once on a small server.
+SCRYPT = {"n": 2**14, "r": 8, "p": 5}
+_few_at_once = threading.Semaphore(3)
+
+
+def scramble(password: str, salt: bytes | None = None) -> str:
+    salt = salt or secrets.token_bytes(16)
+    with _few_at_once:
+        return f"{salt.hex()}${hashlib.scrypt(password.encode(), salt=salt, **SCRYPT).hex()}"
+
+
+NOBODY = scramble(secrets.token_urlsafe())
+
+
+def right_password(person, password) -> bool:
+    """Takes as long for an unknown email as for a known one, so the timing gives nothing away."""
+    saved = (person and person["password"]) or NOBODY
+    same = hmac.compare_digest(scramble(password, bytes.fromhex(saved.split("$")[0])), saved)
+    return same and saved != NOBODY
+
+
+def new_recovery_code() -> str:
+    letters = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"  # none that look alike
+    return "-".join("".join(secrets.choice(letters) for _ in range(5)) for _ in range(4))
+
+
+def recovery_hash(code: str) -> str:
+    return hashed("".join(c for c in code.upper() if c.isalnum()))
+
+
+def start_session(store, person_id):
     token = secrets.token_urlsafe(32)
-    store.add_session(hashed(token), person_id, (datetime.now() + timedelta(days=days)).isoformat(timespec="seconds"))
+    store.add_session(hashed(token), person_id, (datetime.now() + timedelta(days=SESSION_DAYS)).isoformat(timespec="seconds"))
     return token
 
 
 def sign_in(store, code):
-    """Return (session token, days it lasts), or None if the code is wrong or was turned off."""
+    """Return a session token, or None if the code is wrong or was turned off."""
     person = store.person_by_code(hashed(code))
     if not person:
         return None
-    days = VISITOR_SESSION_DAYS if person["visitor"] else SESSION_DAYS
-    return start_session(store, person["id"], days), days
+    return start_session(store, person["id"])
 
 
 def money_left(store, site, person, budgets) -> tuple[float, str]:

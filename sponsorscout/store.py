@@ -9,7 +9,8 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS people (
   id INTEGER PRIMARY KEY, name TEXT NOT NULL, code_hash TEXT NOT NULL UNIQUE,
   spend_limit REAL NOT NULL, is_owner INTEGER NOT NULL DEFAULT 0, active INTEGER NOT NULL DEFAULT 1, created TEXT,
-  visitor INTEGER NOT NULL DEFAULT 0);  -- 1: came in by the public link, without an invite
+  visitor INTEGER NOT NULL DEFAULT 0,  -- 1: came in by the public link, without an invite
+  email TEXT, password TEXT, recovery_hash TEXT);  -- empty until they make an account
 CREATE TABLE IF NOT EXISTS settings (name TEXT PRIMARY KEY, value REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS sessions (
   token_hash TEXT PRIMARY KEY, person_id INTEGER NOT NULL REFERENCES people(id) ON DELETE CASCADE, expires TEXT NOT NULL);
@@ -86,8 +87,12 @@ class Store:
         self.db.executescript(SCHEMA)
         if "person_id" not in {c["name"] for c in self.db.execute("PRAGMA table_info(campaigns)")}:
             self.db.execute("ALTER TABLE campaigns ADD COLUMN person_id INTEGER NOT NULL DEFAULT 0")  # made before logins
-        if "visitor" not in {c["name"] for c in self.db.execute("PRAGMA table_info(people)")}:
-            self.db.execute("ALTER TABLE people ADD COLUMN visitor INTEGER NOT NULL DEFAULT 0")  # made before the public link
+        have = {c["name"] for c in self.db.execute("PRAGMA table_info(people)")}
+        for column, kind in (("visitor", "INTEGER NOT NULL DEFAULT 0"), ("email", "TEXT"), ("password", "TEXT"),
+                             ("recovery_hash", "TEXT")):
+            if column not in have:  # made before the public link or accounts
+                self.db.execute(f"ALTER TABLE people ADD COLUMN {column} {kind}")
+        self.db.execute("CREATE UNIQUE INDEX IF NOT EXISTS one_account_per_email ON people (email)")
         self.lock = threading.RLock()
         # Nothing can still be running when the program has only just started.
         self._write("UPDATE campaigns SET run_status='stopped', run_message='SponsorScout was closed during the run. "
@@ -130,9 +135,9 @@ class Store:
         self._write("DELETE FROM campaigns WHERE id=?", campaign_id)
 
     # People and money, used only when SponsorScout runs as a website
-    def add_person(self, name, code_hash, spend_limit, is_owner=False, visitor=False):
-        return self._write("INSERT INTO people (name, code_hash, spend_limit, is_owner, visitor, created) "
-                           "VALUES (?,?,?,?,?,?)", name, code_hash, spend_limit, int(is_owner), int(visitor), _now()).lastrowid
+    def add_person(self, name, code_hash, spend_limit, is_owner=False):
+        return self._write("INSERT INTO people (name, code_hash, spend_limit, is_owner, created) VALUES (?,?,?,?,?)",
+                           name, code_hash, spend_limit, int(is_owner), _now()).lastrowid
 
     def set_owner(self, code_hash):
         """There is one owner. A new owner code replaces the old one and signs the owner out everywhere."""
@@ -159,14 +164,37 @@ class Store:
         if "code_hash" in fields or not fields.get("active", 1):
             self._write("DELETE FROM sessions WHERE person_id=?", person_id)
 
-    def replace_code(self, person_id, code_hash):
-        """The old link stops working. Browsers already signed in stay signed in."""
-        self._write("UPDATE people SET code_hash=? WHERE id=?", code_hash, person_id)
+    def person_by_email(self, email):
+        rows = self._rows("SELECT * FROM people WHERE email=? AND active=1", email)
+        return rows[0] if rows else None
+
+    def save_account(self, person_id, email, password, recovery_hash, code_hash=None) -> bool:
+        """code_hash: replaces the link they used before. False if the email is taken or they already have an account."""
+        try:
+            return self._write("UPDATE people SET email=?, password=?, recovery_hash=?, code_hash=COALESCE(?, code_hash) "
+                               "WHERE id=? AND email IS NULL", email, password, recovery_hash, code_hash,
+                               person_id).rowcount == 1
+        except sqlite3.IntegrityError:
+            return False
+
+    def add_account(self, email, password, recovery_hash, code_hash):
+        """Someone new from the public link. None if the email is taken."""
+        try:
+            return self._write("INSERT INTO people (name, code_hash, spend_limit, visitor, created, email, password, recovery_hash) "
+                               "VALUES ('Visitor',?,0,1,?,?,?,?)", code_hash, _now(), email, password, recovery_hash).lastrowid
+        except sqlite3.IntegrityError:
+            return None
+
+    def change_password(self, person_id, password, recovery_hash):
+        """Signs them out everywhere."""
+        self._write("UPDATE people SET password=?, recovery_hash=? WHERE id=?",
+                    password, recovery_hash, person_id)
+        self._write("DELETE FROM sessions WHERE person_id=?", person_id)
 
     def erase_person(self, person_id, code_hash):
         """Delete their events and lock the account. The row stays, so its number is never given to someone else."""
         self._write("DELETE FROM campaigns WHERE person_id=?", person_id)
-        self.update_person(person_id, name="", code_hash=code_hash, active=0)
+        self.update_person(person_id, name="", code_hash=code_hash, active=0, email=None, password=None, recovery_hash=None)
 
     def settings(self):
         return {r["name"]: r["value"] for r in self._rows("SELECT * FROM settings")}
