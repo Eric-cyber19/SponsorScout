@@ -20,7 +20,7 @@ services:
       - key: SPONSORSCOUT_MONTHLY_LIMIT # dollars of AI use for everyone together
         value: "25"
       - key: SPONSORSCOUT_GOOGLE_CLIENT_ID # turns on "Continue with Google"; not a secret
-        value: ""
+        value: 213150349411-9pmqu6b93hgnc7urcbhfpn5ehin0i0gm.apps.googleusercontent.com
       - key: SPONSORSCOUT_OWNER_CODE # sign in with this; find it under Environment
         generateValue: true
       - key: SPONSORSCOUT_API_KEY # Render asks for it once, during setup
