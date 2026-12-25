@@ -10,7 +10,7 @@ CREATE TABLE IF NOT EXISTS people (
   id INTEGER PRIMARY KEY, name TEXT NOT NULL, code_hash TEXT NOT NULL UNIQUE,
   spend_limit REAL NOT NULL, is_owner INTEGER NOT NULL DEFAULT 0, active INTEGER NOT NULL DEFAULT 1, created TEXT,
   visitor INTEGER NOT NULL DEFAULT 0,  -- 1: came in by the public link, without an invite
-  email TEXT, password TEXT, recovery_hash TEXT);  -- empty until they make an account
+  email TEXT, password TEXT, recovery_hash TEXT, google_id TEXT);  -- empty until they make an account
 CREATE TABLE IF NOT EXISTS settings (name TEXT PRIMARY KEY, value REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS sessions (
   token_hash TEXT PRIMARY KEY, person_id INTEGER NOT NULL REFERENCES people(id) ON DELETE CASCADE, expires TEXT NOT NULL);
@@ -89,10 +89,11 @@ class Store:
             self.db.execute("ALTER TABLE campaigns ADD COLUMN person_id INTEGER NOT NULL DEFAULT 0")  # made before logins
         have = {c["name"] for c in self.db.execute("PRAGMA table_info(people)")}
         for column, kind in (("visitor", "INTEGER NOT NULL DEFAULT 0"), ("email", "TEXT"), ("password", "TEXT"),
-                             ("recovery_hash", "TEXT")):
+                             ("recovery_hash", "TEXT"), ("google_id", "TEXT")):
             if column not in have:  # made before the public link or accounts
                 self.db.execute(f"ALTER TABLE people ADD COLUMN {column} {kind}")
         self.db.execute("CREATE UNIQUE INDEX IF NOT EXISTS one_account_per_email ON people (email)")
+        self.db.execute("CREATE UNIQUE INDEX IF NOT EXISTS one_account_per_google ON people (google_id)")
         self.lock = threading.RLock()
         # Nothing can still be running when the program has only just started.
         self._write("UPDATE campaigns SET run_status='stopped', run_message='SponsorScout was closed during the run. "
@@ -177,11 +178,29 @@ class Store:
         except sqlite3.IntegrityError:
             return False
 
-    def add_account(self, email, password, recovery_hash, code_hash):
+    def person_by_google(self, google_id):
+        rows = self._rows("SELECT * FROM people WHERE google_id=? AND active=1", google_id)
+        return rows[0] if rows else None
+
+    def connect_google(self, person_id, google_id, email, code_hash=None) -> bool:
+        """Let them sign in with Google too. False if that Google account or email belongs to someone else here."""
+        try:
+            return self._write("UPDATE people SET google_id=?, email=COALESCE(email, ?), code_hash=COALESCE(?, code_hash) "
+                               "WHERE id=? AND google_id IS NULL", google_id, email, code_hash, person_id).rowcount == 1
+        except sqlite3.IntegrityError:
+            return False
+
+    def drop_password(self, person_id):
+        """Only Google can open it from now on. Signs them out everywhere."""
+        self._write("UPDATE people SET password=NULL, recovery_hash=NULL WHERE id=?", person_id)
+        self._write("DELETE FROM sessions WHERE person_id=?", person_id)
+
+    def add_account(self, email, password, recovery_hash, code_hash, google_id=None):
         """Someone new from the public link. None if the email is taken."""
         try:
-            return self._write("INSERT INTO people (name, code_hash, spend_limit, visitor, created, email, password, recovery_hash) "
-                               "VALUES ('Visitor',?,0,1,?,?,?,?)", code_hash, _now(), email, password, recovery_hash).lastrowid
+            return self._write("INSERT INTO people (name, code_hash, spend_limit, visitor, created, email, password, recovery_hash, "
+                               "google_id) VALUES ('Visitor',?,0,1,?,?,?,?,?)", code_hash, _now(), email, password,
+                               recovery_hash, google_id).lastrowid
         except sqlite3.IntegrityError:
             return None
 
@@ -194,7 +213,8 @@ class Store:
     def erase_person(self, person_id, code_hash):
         """Delete their events and lock the account. The row stays, so its number is never given to someone else."""
         self._write("DELETE FROM campaigns WHERE person_id=?", person_id)
-        self.update_person(person_id, name="", code_hash=code_hash, active=0, email=None, password=None, recovery_hash=None)
+        self.update_person(person_id, name="", code_hash=code_hash, active=0, email=None, password=None, recovery_hash=None,
+                           google_id=None)
 
     def settings(self):
         return {r["name"]: r["value"] for r in self._rows("SELECT * FROM settings")}

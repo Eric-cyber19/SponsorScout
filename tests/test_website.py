@@ -57,7 +57,8 @@ def test_strangers_get_nothing():
 
 def test_every_route_was_considered():
     """A new route must be added to the checks here, or be one of the few that are open on purpose."""
-    open_to_all = {"/api/health", "/api/status", "/api/sign-in", "/api/sign-out", "/api/key", "/api/sign-up", "/api/log-in", "/api/recover"}
+    open_to_all = {"/api/health", "/api/status", "/api/sign-in", "/api/sign-out", "/api/key", "/api/sign-up", "/api/log-in", "/api/recover",
+                   "/api/google/start", "/api/google/finish"}
     routes = {r.path for r in Website().app.routes if getattr(r, "path", "").startswith("/api")}
     assert routes - open_to_all == {
         "/api/people", "/api/people/{person_id}", "/api/public", "/api/me", "/api/me/password", "/api/campaigns", "/api/campaigns/open", "/api/campaigns/{campaign_id}",
@@ -412,3 +413,129 @@ def test_a_site_made_before_the_public_link_still_opens(tmp_path):
     old.commit()
     old.close()
     assert Store(path).people()[0]["visitor"] == 0
+
+
+# Google sign-in. A made-up key signs the notes, in place of Google's.
+CLIENT = "site.apps.googleusercontent.com"
+
+
+@pytest.fixture
+def sign(monkeypatch):
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from google.auth import crypt, jwt
+    from google.oauth2 import id_token
+
+    def pair():
+        key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        private = key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.TraditionalOpenSSL,
+                                    serialization.NoEncryption())
+        public = key.public_key().public_bytes(serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo)
+        return crypt.RSASigner.from_string(private, "k1"), public.decode()
+
+    (googles, public), (forgers, _) = pair(), pair()
+    monkeypatch.setattr(id_token, "_fetch_certs", lambda *_: {"k1": public})
+
+    def note(nonce, sub="1", email="ann@gmail.com", forged=False, **changes):
+        now = int(time.time())
+        claims = {"iss": "https://accounts.google.com", "aud": CLIENT, "sub": sub, "email": email, "email_verified": True,
+                  "iat": now, "exp": now + 3600, "nonce": nonce, **changes}
+        return jwt.encode(forgers if forged else googles, claims).decode()
+    return note
+
+
+def google_site(public=True):
+    site = Website()
+    site.app = create_app(site.store, Spy(), Site(OWNER_CODE, 100, google_client_id=CLIENT, address="https://scout.example"))
+    site.owner = site.visitor(OWNER_CODE)
+    if public:
+        go_public(site)
+    return site
+
+
+def google_in(page, sign, **who):
+    from urllib.parse import parse_qs, urlparse
+    asked = parse_qs(urlparse(page.post("/api/google/start").json()["go_to"]).query)
+    assert asked["redirect_uri"] == ["https://scout.example/"] and asked["scope"] == ["openid email"]
+    return page.post("/api/google/finish", json={"credential": sign(asked["nonce"][0], **who)}).status_code
+
+
+def test_google_makes_an_account_and_opens_it_again_later(sign):
+    site = google_site()
+    ann = site.visitor()
+    assert google_in(ann, sign) == 200
+    cid, phone = add(ann), site.visitor()
+    assert google_in(phone, sign, email="new-address@gmail.com") == 200  # the same Google person
+    assert phone.get("/api/campaigns").json()[0]["id"] == cid
+    bob = site.visitor()
+    assert google_in(bob, sign, sub="2", email="bob@gmail.com") == 200
+    assert bob.get("/api/campaigns").json() == []
+    assert log_in(site.visitor(), "ann@gmail.com", "") == 401
+    assert site.visitor().post("/api/recover", json={"email": "ann@gmail.com", "recovery_code": "", "password": PASSWORD}).status_code == 401
+
+
+@pytest.mark.parametrize("bad", [{"forged": True}, {"aud": "another-site"}, {"iss": "https://evil.example"}, {"exp": 1_000_000},
+                                 {"nonce": "from another browser"}, {"email_verified": False}])
+def test_a_fake_or_stolen_google_answer_is_refused(sign, bad):
+    site = google_site()
+    page = site.visitor()
+    page.post("/api/google/start")
+    nonce = page.cookies["sponsorscout-google"]
+    assert page.post("/api/google/finish", json={"credential": sign(**{"nonce": nonce, **bad})}).status_code == 401
+    assert page.get("/api/campaigns").status_code == 401
+    assert site.visitor().post("/api/google/finish", json={"credential": sign(nonce)}).status_code == 401  # stolen
+    assert page.post("/api/google/finish", json={"credential": "nonsense"}).status_code == 401
+
+
+def test_someone_who_signed_up_with_your_email_is_shut_out_when_you_arrive(sign):
+    site = google_site()
+    squatter = newcomer(site, "ann@gmail.com")
+    ann = site.visitor()
+    assert google_in(ann, sign) == 200
+    assert squatter.get("/api/campaigns").status_code == 401
+    assert log_in(site.visitor(), "ann@gmail.com") == 401
+    assert ann.get("/api/status").json()["person"]["has_password"] is False
+
+
+def test_google_cannot_take_over_an_address_it_does_not_run_or_the_owners_account(sign):
+    site = google_site()
+    newcomer(site, "ann@school.edu")
+    assert google_in(site.visitor(), sign, email="ann@school.edu") == 409
+    assert google_in(site.visitor(), sign, email="ann@school.edu", hd="school.edu") == 200
+    site.owner.post("/api/sign-up", json={"email": "owner@gmail.com", "password": PASSWORD})
+    assert google_in(site.visitor(), sign, sub="9", email="owner@gmail.com") == 409
+
+
+def test_connecting_google_keeps_the_password_and_events(sign):
+    site = google_site()
+    golf = add(site.owner)
+    assert google_in(site.owner, sign, sub="9", email="owner@gmail.com") == 200
+    laptop = site.visitor()
+    assert google_in(laptop, sign, sub="9", email="owner@gmail.com") == 200
+    assert laptop.get("/api/people").status_code == 200 and laptop.get("/api/campaigns").json()[0]["id"] == golf
+    assert site.visitor(OWNER_CODE).get("/api/people").status_code == 200
+    ann = newcomer(site, "ann@school.edu")
+    assert google_in(ann, sign, sub="9", email="owner@gmail.com") == 409  # already someone else's
+    assert google_in(ann, sign, sub="3", email="ann.other@gmail.com") == 200
+    assert log_in(site.visitor(), "ann@school.edu") == 200
+
+
+def test_google_respects_a_closed_site_and_stays_off_until_set_up(sign):
+    assert google_in(google_site(public=False).visitor(), sign) == 403
+    site = Website()
+    assert site.visitor().post("/api/google/start").status_code == 403
+    assert site.visitor().get("/api/status").json()["google"] is False
+
+
+def test_a_deleted_google_account_starts_empty_next_time(sign):
+    site = google_site()
+    ann = site.visitor()
+    google_in(ann, sign)
+    add(ann)
+    assert ann.delete("/api/me").status_code == 200
+    assert google_in(ann, sign) == 200
+    assert ann.get("/api/campaigns").json() == []
+
+
+def test_anyone_can_read_the_privacy_page():
+    assert "Deleting it" in Website().visitor().get("/privacy.html").text

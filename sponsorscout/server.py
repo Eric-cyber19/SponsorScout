@@ -16,7 +16,7 @@ from fastapi.responses import JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import AfterValidator, BaseModel, Field
 
-from . import access, export, keys
+from . import access, export, google, keys
 from .campaign import Campaign, key as business_key
 from .graph import run
 from .llm import Claude, SetupError
@@ -76,6 +76,10 @@ class SignUp(BaseModel):
 class LogIn(BaseModel):
     email: Email
     password: Password
+
+
+class GoogleAnswer(BaseModel):
+    credential: str = Field(max_length=5000)
 
 
 class Recover(BaseModel):
@@ -226,6 +230,7 @@ def create_app(store: Store, demo=None, site: access.Site | None = None):
     @app.get("/api/status")
     def status(request: Request):
         answer = {"demo": bool(demo), "hosted": bool(site), "has_key": bool(demo or keys.get()), "person": None,
+                  "google": bool(site and site.google_client_id and site.address),
                   "public": bool(site and access.public_settings(store)["public"])}
         try:
             person = signed_in(request)
@@ -234,7 +239,8 @@ def create_app(store: Store, demo=None, site: access.Site | None = None):
         if site:
             left, why = access.money_left(store, site, person, list(budgets.values()))
             answer["person"] = {"name": person["name"], "is_owner": bool(person["is_owner"]),
-                                "email": person["email"], "left": max(0, left),
+                                "email": person["email"],
+                                "has_password": bool(person["password"]), "google": bool(person["google_id"]), "left": max(0, left),
                                 "out_of_money": why if left < SMALLEST_RUN else ""}
         return answer
 
@@ -306,12 +312,62 @@ def create_app(store: Store, demo=None, site: access.Site | None = None):
     @app.post("/api/recover", dependencies=[Depends(hosted_only)])
     def recover(body: Recover, request: Request, response: Response):
         """Set a new password with the recovery code, which is then replaced."""
-        person = checked(body.email, request, lambda p: bool(p) and secrets.compare_digest(
+        person = checked(body.email, request, lambda p: bool(p and p["recovery_hash"]) and secrets.compare_digest(
             p["recovery_hash"], access.recovery_hash(body.recovery_code)), "That email and recovery code don't match.")
         recovery = access.new_recovery_code()
         store.change_password(person["id"], access.scramble(body.password), access.recovery_hash(recovery))
         set_cookie(response, access.start_session(store, person["id"]))
         return {"recovery_code": recovery}
+
+    def google_on():
+        if not site or not site.google_client_id or not site.address:
+            raise HTTPException(403, "Google sign-in isn't set up here.")
+
+    @app.post("/api/google/start", dependencies=[Depends(google_on)])
+    def google_start(response: Response):
+        nonce = secrets.token_urlsafe(24)
+        response.set_cookie(access.GOOGLE_COOKIE, nonce, max_age=600, httponly=True, secure=site.secure_cookie, samesite="strict")
+        return {"go_to": google.page_address(site.google_client_id, site.address.rstrip("/") + "/", nonce)}
+
+    @app.post("/api/google/finish", dependencies=[Depends(google_on)])
+    def google_finish(body: GoogleAnswer, request: Request, response: Response):
+        them = google.read(body.credential, site.google_client_id, request.cookies.get(access.GOOGLE_COOKIE))
+        if not them:
+            raise HTTPException(401, "Google sign-in didn't work. Try again.")
+        response.delete_cookie(access.GOOGLE_COOKIE)
+        try:
+            here = signed_in(request)
+        except HTTPException:
+            here = None
+        known = store.person_by_google(them.id)
+        if here and not (known and known["id"] == here["id"]):  # adding Google to the account that is open
+            unused = access.hashed(access.new_code())
+            if known or not store.connect_google(here["id"], them.id, them.email,
+                                                 None if here["is_owner"] or here["email"] else unused):
+                raise HTTPException(409, "That Google account, or its email, is already used by another account here.")
+            return {}
+        if not known:
+            known = store.person_by_email(them.email)
+            if known:
+                # Emails typed at sign-up are never checked, so only the address's real owner may take the account over,
+                # and then its old password must stop working. The website owner's account is never handed over this way.
+                if not them.owns_email or known["is_owner"] or known["google_id"]:
+                    raise HTTPException(409, "That email already has an account. Sign in with your password, "
+                                             "then connect Google on the Account page.")
+                if not store.connect_google(known["id"], them.id, them.email):
+                    raise HTTPException(409, "That didn't work. Try again.")
+                store.drop_password(known["id"])
+        if not known:
+            if not access.public_settings(store)["public"]:
+                raise HTTPException(403, "This website isn't open to new people right now.")
+            if not new_accounts.allow(address(request)):
+                raise HTTPException(429, "Too many new accounts today. Try again tomorrow.")
+            person_id = store.add_account(them.email, None, None, access.hashed(access.new_code()), them.id)
+            if not person_id:
+                raise HTTPException(409, "That email already has an account.")
+            known = {"id": person_id}
+        set_cookie(response, access.start_session(store, known["id"]))
+        return {}
 
     def checked(email, request, is_right, problem):
         """The person with this email, if is_right says so. Every wrong try is counted."""

@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 
 COOKIE = "sponsorscout"
+GOOGLE_COOKIE = "sponsorscout-google"  # ties Google's answer to the browser that asked
 SESSION_DAYS = 30
 NEW_PER_ADDRESS, NEW_PER_DAY = 20, 300  # new accounts a day, so a script can't fill the disk
 EVENTS_PER_VISITOR = 10
@@ -21,6 +22,8 @@ class Site:
     owner_code: str
     monthly_limit: float = 25.0
     secure_cookie: bool = True
+    google_client_id: str = ""  # empty: no Google button
+    address: str = ""  # such as https://example.com, where Google sends people back to
 
     def __post_init__(self):
         if len(self.owner_code) < 20:
@@ -29,7 +32,9 @@ class Site:
     @classmethod
     def from_environment(cls):
         return cls(os.environ.get("SPONSORSCOUT_OWNER_CODE", ""),
-                   float(os.environ.get("SPONSORSCOUT_MONTHLY_LIMIT") or 25))
+                   float(os.environ.get("SPONSORSCOUT_MONTHLY_LIMIT") or 25),
+                   google_client_id=os.environ.get("SPONSORSCOUT_GOOGLE_CLIENT_ID", "").strip(),
+                   address=os.environ.get("SPONSORSCOUT_ADDRESS") or os.environ.get("RENDER_EXTERNAL_URL", ""))
 
 
 def hashed(secret: str) -> str:

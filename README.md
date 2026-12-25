@@ -35,6 +35,7 @@ Add `--demo` to either one to try it free and offline with placeholder text.
 With sign-up on, everyone can use the same address. People sign up with an email and password, and get a private space and a small amount of free agent work. No email is ever sent, so each account comes with a recovery code for a forgotten password. You set how much is free for each person and for all of them each month.
 
 - Each person has a total spending limit, and `SPONSORSCOUT_MONTHLY_LIMIT` covers everyone together. Deleting an event doesn't reset either one.
+- To add a **Continue with Google** button, make a web client at https://console.cloud.google.com/auth/clients with your site's address, ending in `/`, as the redirect URI. Put its client ID in `SPONSORSCOUT_GOOGLE_CLIENT_ID`. No client secret is needed.
 - People see only their own events, and the owner can't see anyone else's on the website. Whoever runs the Render account can reach the database.
 - Costs are estimated from Claude's token counts, so also set a spending limit in the Claude Console.
 - To move an event between copies of SponsorScout, use **Save a copy** and **Open a saved copy**.

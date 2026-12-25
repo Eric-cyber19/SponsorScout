@@ -1,0 +1,4 @@
+:root { color-scheme: light dark; }
+body { font: 16px/1.6 system-ui, sans-serif; margin: 0; }
+main { max-width: 640px; margin: 0 auto; padding: 24px 20px 64px; }
+li { margin-bottom: 8px; }

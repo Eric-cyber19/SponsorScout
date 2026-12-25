@@ -1,4 +1,4 @@
-import { StrictMode, useEffect, useState } from "react";
+import { useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { api } from "./api.js";
 import Account, { Welcome } from "./Account.jsx";
@@ -6,6 +6,14 @@ import Details from "./Details.jsx";
 import Event from "./Event.jsx";
 import People from "./People.jsx";
 import "./style.css";
+
+// Google sends people back with its answer after the #. Take it out of the address bar right away.
+const fromGoogle = /^#(id_token|error)=|[#&]id_token=/.test(location.hash) ? new URLSearchParams(location.hash.slice(1)) : null;
+if (fromGoogle) history.replaceState(null, "", "#/");
+let sent = false;
+const finishGoogle = () => (fromGoogle.get("id_token")
+  ? api("/google/finish", "POST", { credential: fromGoogle.get("id_token") })
+  : Promise.reject(new Error("Google sign-in was cancelled.")));
 
 function useHash() {
   const [hash, setHash] = useState(location.hash);
@@ -22,18 +30,27 @@ function App() {
   const refresh = () => api("/status").then(setStatus).catch(() => {});
   const hash = useHash();
   const [, id, page] = hash.split("/");
-  useEffect(() => { refresh(); }, [hash]);
+  const [problem, setProblem] = useState("");
+  useEffect(() => {
+    if (fromGoogle && !sent) {
+      sent = true;
+      finishGoogle().catch((e) => setProblem(e.message)).then(refresh);
+    } else {
+      setProblem("");
+      refresh();
+    }
+  }, [hash]);
 
   if (!status) return null;
   if (status.hosted && (!status.person || id === "join")) {
     const code = id === "join" ? decodeURIComponent(page || "") : "";
-    return <main><Welcome key={code} code={code} open={status.public} onDone={refresh} /></main>;
+    return <main><Welcome key={code} code={code} open={status.public} google={status.google} problem={problem} onDone={refresh} /></main>;
   }
   const { person } = status;
 
   let view = <Events noAccount={person && !person.email} />;
   if (id === "people" && person?.is_owner) view = <People />;
-  else if (id === "account" && person) view = <Account person={person} onChange={refresh} />;
+  else if (id === "account" && person) view = <Account person={person} google={status.google} onChange={refresh} />;
   else if (id === "new") view = <Details key="new" />;
   else if (id && page === "edit") view = <Details key={id} id={id} />;
   else if (id) view = <Event key={id} id={id} needsKey={!status.has_key} hosted={status.hosted} blocked={person?.out_of_money} onKey={refresh} />;
@@ -53,7 +70,7 @@ function App() {
         {person && <a href="#/account">Account</a>}
         {(person?.email || person?.is_owner) && <button className="link" onClick={() => api("/sign-out", "POST").then(refresh)}>Sign out</button>}
       </header>
-      <main>{view}</main>
+      <main>{problem && <p className="error" role="alert">{problem}</p>}{view}</main>
     </>
   );
 }
@@ -113,4 +130,4 @@ function Events({ noAccount }) {
   );
 }
 
-createRoot(document.getElementById("root")).render(<StrictMode><App /></StrictMode>);
+createRoot(document.getElementById("root")).render(<App />);
